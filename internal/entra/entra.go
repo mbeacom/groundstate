@@ -11,6 +11,8 @@ package entra
 
 import (
 	"context"
+	"fmt"
+	"regexp"
 	"sort"
 	"strings"
 )
@@ -56,10 +58,18 @@ type Directory interface {
 }
 
 // Identities lists user-assigned managed identities with their federated
-// credentials, for one subscription.
+// credentials, for one subscription. It returns what it could read plus
+// notes for what it could not; err means nothing could be listed.
 type Identities interface {
-	List(ctx context.Context) ([]Identity, error)
+	Scope() string
+	List(ctx context.Context) ([]Identity, []string, error)
 }
+
+// hcpSubjectRE is the subject HCP Terraform and TFE put in workload
+// identity tokens. A credential with this subject shape is reported even
+// when its issuer is not one we were told about (another HCP region, a TFE
+// host missing from the manifest).
+var hcpSubjectRE = regexp.MustCompile(`^organization:[^:]+:project:.+:workspace:[^:]+:run_phase:[^:]+$`)
 
 // Trust is one federated credential that trusts an HCP/TFE issuer.
 type Trust struct {
@@ -67,8 +77,10 @@ type Trust struct {
 	Owner     string `json:"owner"`     // display or resource name
 	ClientID  string `json:"clientId"`
 	// Ref is the app object ID or the identity's resource ID.
-	Ref        string   `json:"ref"`
-	Credential FIC      `json:"credential"`
+	Ref        string `json:"ref"`
+	Credential FIC    `json:"credential"`
+	// Match is "issuer" or "subject-shape" (unknown issuer, HCP-style subject).
+	Match      string   `json:"match"`
 	Workspaces []string `json:"workspaces,omitempty"` // manifest workspaces the subject names
 	Action     string   `json:"action"`
 }
@@ -84,10 +96,15 @@ type AppCreds struct {
 
 // Report is the result of Scan.
 type Report struct {
-	Issuers []string   `json:"issuers"`
+	Issuers []string `json:"issuers"`
+	// Scanned names what was read, so an empty Trusts is never mistaken
+	// for "the tenant is clean".
+	Scanned []string   `json:"scanned"`
 	Trusts  []Trust    `json:"trusts"`
 	Apps    []AppCreds `json:"appCredentials"`
-	Notes   []string   `json:"notes,omitempty"`
+	// Incomplete lists what could not be read.
+	Incomplete []string `json:"incomplete,omitempty"`
+	Notes      []string `json:"notes,omitempty"`
 }
 
 // Options selects what Scan looks for.
@@ -117,10 +134,12 @@ func subjectWorkspace(subject string) string {
 	return ""
 }
 
-// Scan reads apps and (if ids is non-nil) managed identities and reports
-// every federated credential trusting one of opts.Issuers, plus the
-// password/certificate credentials of those apps and of opts.ClientIDs.
-func Scan(ctx context.Context, dir Directory, ids Identities, opts Options) (Report, error) {
+// Scan reads apps and managed identities and reports every federated
+// credential trusting one of opts.Issuers (or carrying an HCP-shaped
+// subject), plus the password/certificate credentials of those apps and of
+// opts.ClientIDs. A source that fails is recorded in Incomplete and the
+// rest is still reported; err only when nothing could be read.
+func Scan(ctx context.Context, dir Directory, ids []Identities, opts Options) (Report, error) {
 	r := Report{}
 	want := map[string]bool{}
 	for _, i := range opts.Issuers {
@@ -142,9 +161,25 @@ func Scan(ctx context.Context, dir Directory, ids Identities, opts Options) (Rep
 		}
 	}
 
-	trust := func(kind, owner, clientID, ref string, f FIC) Trust {
-		t := Trust{OwnerKind: kind, Owner: owner, ClientID: clientID, Ref: ref, Credential: f,
-			Action: "Delete this federated credential: anyone who can mint tokens from this issuer can act as this identity."}
+	match := func(f FIC) string {
+		switch {
+		case want[normIssuer(f.Issuer)]:
+			return "issuer"
+		case hcpSubjectRE.MatchString(f.Subject):
+			return "subject-shape"
+		}
+		return ""
+	}
+	trust := func(kind, owner, clientID, ref string, f FIC, how string) Trust {
+		t := Trust{OwnerKind: kind, Owner: owner, ClientID: clientID, Ref: ref, Credential: f, Match: how}
+		if kind == "app" {
+			t.Action = fmt.Sprintf("Export it (az ad app federated-credential list --id %s -o json), then delete it (az ad app federated-credential delete --id %s --federated-credential-id %s): anyone who can mint tokens from this issuer can act as this identity.", clientID, clientID, f.Name)
+		} else {
+			t.Action = fmt.Sprintf("Export it (az identity federated-credential list --ids %s -o json), then delete it by name (%s): anyone who can mint tokens from this issuer can act as this identity.", ref, f.Name)
+		}
+		if how == "subject-shape" {
+			t.Action += " Its issuer was not in the list, but the subject has HCP's shape: confirm the issuer is an HCP/TFE host."
+		}
 		if f.Subject == "" {
 			t.Action += " It uses a claims-matching expression; inspect which workspaces it admits."
 		} else if ws := subjectWorkspace(f.Subject); ws != "" && known[ws] {
@@ -153,16 +188,20 @@ func Scan(ctx context.Context, dir Directory, ids Identities, opts Options) (Rep
 		return t
 	}
 
+	var failures int
 	apps, err := dir.Applications(ctx)
 	if err != nil {
-		return Report{}, err
+		failures++
+		r.Incomplete = append(r.Incomplete, "app registrations (Microsoft Graph) could not be read: "+err.Error())
+	} else {
+		r.Scanned = append(r.Scanned, fmt.Sprintf("app registrations (Microsoft Graph): %d", len(apps)))
 	}
 	for _, a := range apps {
 		trusted := false
 		for _, f := range a.FICs {
-			if want[normIssuer(f.Issuer)] {
+			if how := match(f); how != "" {
 				trusted = true
-				r.Trusts = append(r.Trusts, trust("app", a.DisplayName, a.AppID, a.ObjectID, f))
+				r.Trusts = append(r.Trusts, trust("app", a.DisplayName, a.AppID, a.ObjectID, f, how))
 			}
 		}
 		why := ""
@@ -184,24 +223,34 @@ func Scan(ctx context.Context, dir Directory, ids Identities, opts Options) (Rep
 		r.Apps = append(r.Apps, ac)
 		delete(extra, strings.ToLower(a.AppID))
 	}
-	for c := range extra {
-		r.Notes = append(r.Notes, "client ID "+c+" was not found among app registrations you can read")
+	if err == nil {
+		for c := range extra {
+			r.Notes = append(r.Notes, "client ID "+c+" was not found among app registrations you can read")
+		}
 	}
 
-	if ids == nil {
-		r.Notes = append(r.Notes, "managed identities were not scanned (no subscription)")
-	} else {
-		list, err := ids.List(ctx)
+	if len(ids) == 0 {
+		r.Incomplete = append(r.Incomplete, "managed identities were not scanned (no subscription)")
+	}
+	for _, src := range ids {
+		list, notes, err := src.List(ctx)
+		r.Incomplete = append(r.Incomplete, notes...)
 		if err != nil {
-			return Report{}, err
+			failures++
+			r.Incomplete = append(r.Incomplete, "managed identities in "+src.Scope()+" could not be listed: "+err.Error())
+			continue
 		}
+		r.Scanned = append(r.Scanned, fmt.Sprintf("managed identities in %s: %d", src.Scope(), len(list)))
 		for _, id := range list {
 			for _, f := range id.FICs {
-				if want[normIssuer(f.Issuer)] {
-					r.Trusts = append(r.Trusts, trust("managed-identity", id.Name, id.ClientID, id.ResourceID, f))
+				if how := match(f); how != "" {
+					r.Trusts = append(r.Trusts, trust("managed-identity", id.Name, id.ClientID, id.ResourceID, f, how))
 				}
 			}
 		}
+	}
+	if failures > 0 && failures == 1+len(ids) {
+		return Report{}, fmt.Errorf("nothing could be read: %s", strings.Join(r.Incomplete, "; "))
 	}
 	sort.SliceStable(r.Trusts, func(i, j int) bool {
 		if r.Trusts[i].Owner != r.Trusts[j].Owner {

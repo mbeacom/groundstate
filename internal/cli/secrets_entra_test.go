@@ -20,11 +20,11 @@ func TestSecretsEntraReportsHCPTrust(t *testing.T) {
 	mpath, _ := setup(t, manifest.PhaseMoved)
 	m, _ := manifest.Load(mpath)
 	before, _ := os.ReadFile(mpath)
-	var gotSub string
+	var gotSub []string
 	old := entraFactory
 	t.Cleanup(func() { entraFactory = old })
-	entraFactory = func(sub string) (entra.Directory, entra.Identities, error) {
-		gotSub = sub
+	entraFactory = func(subs []string) (entra.Directory, []entra.Identities, error) {
+		gotSub = subs
 		return cliFakeDir{{AppID: "a1", DisplayName: "tf", FICs: []entra.FIC{{Name: "hcp", Issuer: entra.HCPIssuer,
 			Subject: "organization:o:project:p:workspace:" + m.Workspaces[0].Name + ":run_phase:apply"}}}}, nil, nil
 	}
@@ -36,7 +36,7 @@ func TestSecretsEntraReportsHCPTrust(t *testing.T) {
 	if err := json.Unmarshal([]byte(out), &r); err != nil || len(r.Trusts) != 1 || r.Trusts[0].Workspaces[0] != m.Workspaces[0].Name {
 		t.Fatalf("%v\n%s", err, out)
 	}
-	if gotSub != m.Target.Backend.SubscriptionID {
+	if len(gotSub) != 1 || gotSub[0] != m.Target.Backend.SubscriptionID {
 		t.Fatalf("subscription = %q", gotSub)
 	}
 	after, _ := os.ReadFile(mpath)
@@ -48,7 +48,7 @@ func TestSecretsEntraReportsHCPTrust(t *testing.T) {
 		t.Fatalf("evidence = %v", ev)
 	}
 	code, out, _ = run(t, "secrets", "entra", "--manifest", mpath, "--no-managed-identities")
-	if code != 0 || !strings.Contains(out, "TRUST app \"tf\"") || gotSub != "" {
+	if code != 0 || !strings.Contains(out, "TRUST app \"tf\"") || len(gotSub) != 0 || !strings.Contains(out, "INCOMPLETE: managed identities were not scanned") {
 		t.Fatalf("table (sub %q):\n%s", gotSub, out)
 	}
 }

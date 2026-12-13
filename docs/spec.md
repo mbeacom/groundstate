@@ -393,12 +393,15 @@ Tests feed a marker through every source and assert it reaches no report, table,
 
 ### 4.6 `secrets entra` (ADR-0008 item 3, proposed)
 
-`secrets entra [--issuer <url>]... [--client-id <id>]... [--subscription <id>] [--no-managed-identities]` finds, **read-only**, the Entra trust an HCP incident exposes:
+`secrets entra [--issuer <url>]... [--client-id <id>]... [--subscription <id>]... [--no-managed-identities]` finds, **read-only**, the Entra trust an HCP incident exposes:
 - every federated identity credential whose issuer is `https://app.terraform.io`, the manifest's TFE `source.hostname`, or a given `--issuer`
   - on app registrations: one paged Microsoft Graph `GET /applications?$expand=federatedIdentityCredentials`
-  - on user-assigned managed identities in the target subscription: `armmsi`
+  - on user-assigned managed identities in each `--subscription` (default: only the manifest's target subscription, so pass every subscription your workloads use): `armmsi`
+- any credential whose subject has HCP's shape (`organization:…:project:…:workspace:…:run_phase:…`) whatever its issuer, marked `subject-shape`. This catches other HCP regions and TFE hosts the manifest doesn't name; HashiCorp's own examples build the issuer from `https://${tfc_hostname}`.
 - HCP subjects (`organization:…:workspace:<w>:run_phase:…`) mapped back to manifest workspaces
 - the password and certificate credentials of those apps and of each `--client-id` (apps HCP used by secret), as key ID, name and expiry only
+
+The report always lists what was **scanned** (app count, each subscription's identity count) and what is **incomplete**. A failing source (Graph 403, one subscription, one identity's credentials) is recorded and the rest is still reported. Only a total failure is an error, so an empty result is never mistaken for a clean tenant.
 
 Graph's `passwordCredentials.hint` (the first three characters of a secret), `secretText` and `keyCredentials.key` are never decoded. `nextLink`s are followed only on the Graph host. Error bodies are not quoted. Auth is `DefaultAzureCredential`, and Graph needs directory read access. Evidence goes to `evidence/_tenant/<ts>-entra.json`. Nothing is deleted or rotated: each item carries the action for a human.
 
@@ -406,6 +409,7 @@ Sandbox-checked 2026-12-13, with an app registration (`app.terraform.io` trust a
 - both trusts were found and mapped to their workspace
 - the secret was listed by key ID
 - the live 3-character hint appeared nowhere in the output or evidence
+- paging with `$top=1` across three apps returned the same set as the default page size, so real `nextLink`s pass the same-host check
 - everything was deleted afterwards
 
 ## 5. Reconstruct algorithm (v1)

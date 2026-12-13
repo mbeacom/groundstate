@@ -24,31 +24,31 @@ const tenantEvidenceDir = "_tenant"
 
 // EntraEvidence records the report: names, IDs and metadata only.
 type EntraEvidence struct {
-	Schema       string       `json:"schema"`
-	GeneratedAt  time.Time    `json:"generatedAt"`
-	Groundstate  string       `json:"groundstateVersion"`
-	Subscription string       `json:"subscription,omitempty"`
-	Report       entra.Report `json:"report"`
+	Schema        string       `json:"schema"`
+	GeneratedAt   time.Time    `json:"generatedAt"`
+	Groundstate   string       `json:"groundstateVersion"`
+	Subscriptions []string     `json:"subscriptions,omitempty"`
+	Report        entra.Report `json:"report"`
 }
 
 // entraFactory builds the read-only clients; tests replace it.
-var entraFactory = func(subscription string) (entra.Directory, entra.Identities, error) {
+var entraFactory = func(subscriptions []string) (entra.Directory, []entra.Identities, error) {
 	cred, err := azidentity.NewDefaultAzureCredential(nil)
 	if err != nil {
 		return nil, nil, err
 	}
-	var ids entra.Identities
-	if subscription != "" {
-		ids = entra.ManagedIdentities{Cred: cred, SubscriptionID: subscription}
+	var ids []entra.Identities
+	for _, s := range subscriptions {
+		ids = append(ids, entra.ManagedIdentities{Cred: cred, SubscriptionID: s})
 	}
 	return entra.Graph{Cred: cred}, ids, nil
 }
 
 type entraOpts struct {
-	issuers      []string
-	clientIDs    []string
-	subscription string
-	noIdentities bool
+	issuers       []string
+	clientIDs     []string
+	subscriptions []string
+	noIdentities  bool
 }
 
 func newSecretsEntraCmd(g *globals) *cobra.Command {
@@ -67,7 +67,7 @@ func newSecretsEntraCmd(g *globals) *cobra.Command {
 	f := cmd.Flags()
 	f.StringArrayVar(&o.issuers, "issuer", nil, "another issuer URL to match (repeatable)")
 	f.StringArrayVar(&o.clientIDs, "client-id", nil, "client ID of an app HCP used by secret or certificate (repeatable)")
-	f.StringVar(&o.subscription, "subscription", "", "subscription to scan for managed identities (default: the manifest's target subscription)")
+	f.StringArrayVar(&o.subscriptions, "subscription", nil, "subscription to scan for managed identities (repeatable; default: the manifest's target subscription only — pass every subscription your workloads use)")
 	f.BoolVar(&o.noIdentities, "no-managed-identities", false, "skip managed identities")
 	return cmd
 }
@@ -89,14 +89,14 @@ func runSecretsEntra(ctx context.Context, cmd *cobra.Command, g *globals, o *ent
 	for _, w := range m.Workspaces {
 		names = append(names, w.Name)
 	}
-	sub := o.subscription
-	if sub == "" {
-		sub = m.Target.Backend.SubscriptionID
+	subs := o.subscriptions
+	if len(subs) == 0 && m.Target.Backend.SubscriptionID != "" {
+		subs = []string{m.Target.Backend.SubscriptionID}
 	}
 	if o.noIdentities {
-		sub = ""
+		subs = nil
 	}
-	dir, ids, err := entraFactory(sub)
+	dir, ids, err := entraFactory(subs)
 	if err != nil {
 		return toolErr("azure credentials: %v", err)
 	}
@@ -106,7 +106,7 @@ func runSecretsEntra(ctx context.Context, cmd *cobra.Command, g *globals, o *ent
 	}
 	t := now()
 	rel, err := evidence.Write(filepath.Dir(g.manifest), tenantEvidenceDir, "entra", t,
-		EntraEvidence{Schema: EntraEvidenceSchema, GeneratedAt: t.UTC(), Groundstate: Version, Subscription: sub, Report: r})
+		EntraEvidence{Schema: EntraEvidenceSchema, GeneratedAt: t.UTC(), Groundstate: Version, Subscriptions: subs, Report: r})
 	if err != nil {
 		return toolErr("write evidence: %w", err)
 	}
@@ -114,12 +114,18 @@ func runSecretsEntra(ctx context.Context, cmd *cobra.Command, g *globals, o *ent
 		return writeJSON(cmd.OutOrStdout(), r)
 	}
 	out := cmd.OutOrStdout()
-	fmt.Fprintf(out, "issuers: %s\n", strings.Join(r.Issuers, ", "))
+	fmt.Fprintf(out, "issuers: %s (plus any credential with an HCP-shaped subject)\n", strings.Join(r.Issuers, ", "))
+	for _, s := range r.Scanned {
+		fmt.Fprintf(out, "scanned: %s\n", s)
+	}
+	for _, s := range r.Incomplete {
+		fmt.Fprintf(out, "INCOMPLETE: %s\n", s)
+	}
 	if len(r.Trusts) == 0 {
-		fmt.Fprintln(out, "no federated credentials trust these issuers")
+		fmt.Fprintln(out, "no HCP/TFE trusts found in what was scanned (only the scopes above)")
 	}
 	for _, tr := range r.Trusts {
-		fmt.Fprintf(out, "TRUST %s %q (client %s): credential %q, issuer %s, subject %q", tr.OwnerKind, tr.Owner, tr.ClientID, tr.Credential.Name, tr.Credential.Issuer, tr.Credential.Subject)
+		fmt.Fprintf(out, "TRUST %s %q (client %s): credential %q, issuer %s, subject %q, matched by %s", tr.OwnerKind, tr.Owner, tr.ClientID, tr.Credential.Name, tr.Credential.Issuer, tr.Credential.Subject, tr.Match)
 		if len(tr.Workspaces) > 0 {
 			fmt.Fprintf(out, ", workspace %s", strings.Join(tr.Workspaces, ","))
 		}

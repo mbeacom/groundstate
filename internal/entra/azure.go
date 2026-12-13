@@ -26,6 +26,8 @@ type Graph struct {
 	Cred azcore.TokenCredential
 	HTTP *http.Client
 	Base string // GraphBase unless testing
+	// PageSize is $top (default 100).
+	PageSize int
 }
 
 // The wire types name only metadata. passwordCredentials.hint (the first
@@ -67,7 +69,11 @@ func (g Graph) Applications(ctx context.Context) ([]App, error) {
 	q := url.Values{}
 	q.Set("$select", "id,appId,displayName,passwordCredentials,keyCredentials")
 	q.Set("$expand", "federatedIdentityCredentials")
-	q.Set("$top", "100")
+	top := g.PageSize
+	if top <= 0 {
+		top = 100
+	}
+	q.Set("$top", fmt.Sprint(top))
 	next := base + "/applications?" + q.Encode()
 	var out []App
 	for pages := 0; next != ""; pages++ {
@@ -128,19 +134,28 @@ type ManagedIdentities struct {
 	Options        *arm.ClientOptions // nil for public cloud
 }
 
-// List walks every identity and its federated credentials.
-func (m ManagedIdentities) List(ctx context.Context) ([]Identity, error) {
+// Scope names the subscription.
+func (m ManagedIdentities) Scope() string { return "subscription " + m.SubscriptionID }
+
+// List walks every identity and its federated credentials. An identity
+// whose credentials can't be listed is noted and skipped.
+func (m ManagedIdentities) List(ctx context.Context) ([]Identity, []string, error) {
 	f, err := armmsi.NewClientFactory(m.SubscriptionID, m.Cred, m.Options)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
+	var notes []string
 	idc, ficc := f.NewUserAssignedIdentitiesClient(), f.NewFederatedIdentityCredentialsClient()
 	var out []Identity
 	pager := idc.NewListBySubscriptionPager(nil)
 	for pager.More() {
 		page, err := pager.NextPage(ctx)
 		if err != nil {
-			return nil, fmt.Errorf("list managed identities: %w", err)
+			if len(out) == 0 {
+				return nil, notes, fmt.Errorf("list managed identities: %w", armError(err))
+			}
+			notes = append(notes, fmt.Sprintf("%s: listing stopped after %d identities: %v", m.Scope(), len(out), armError(err)))
+			break
 		}
 		for _, id := range page.Value {
 			if id == nil || id.ID == nil {
@@ -158,7 +173,8 @@ func (m ManagedIdentities) List(ctx context.Context) ([]Identity, error) {
 			for fp.More() {
 				fpage, err := fp.NextPage(ctx)
 				if err != nil {
-					return nil, fmt.Errorf("list federated credentials of %s: %w", rid.Name, err)
+					notes = append(notes, fmt.Sprintf("federated credentials of identity %s could not be listed: %v", *id.ID, armError(err)))
+					break
 				}
 				for _, c := range fpage.Value {
 					if c == nil || c.Properties == nil {
@@ -180,5 +196,15 @@ func (m ManagedIdentities) List(ctx context.Context) ([]Identity, error) {
 			out = append(out, ident)
 		}
 	}
-	return out, nil
+	return out, notes, nil
+}
+
+// armError keeps the status code and error code of an ARM failure, not
+// its body.
+func armError(err error) error {
+	var re *azcore.ResponseError
+	if errors.As(err, &re) {
+		return fmt.Errorf("HTTP %d %s", re.StatusCode, re.ErrorCode)
+	}
+	return errors.New("request failed")
 }
