@@ -27,7 +27,10 @@ Places a state copy may exist:
 | Source | Notes |
 | --- | --- |
 | Prior `terraform state pull` backups | Best case. Check lineage/serial. |
-| CI artifacts / logs | Some pipelines archive plan/state JSON. |
+| HCP state-version downloads | Use the **raw** state (`hosted-state-download-url`). The JSON download (`hosted-json-state-download-url`, the `show -json` shape) has no lineage or serial and can't be pushed. Doc-checked: [state versions API](https://developer.hashicorp.com/terraform/cloud-docs/api-docs/state-versions), 2026-12-13. A saved API response is not state, and its signed URLs should be treated as secrets. |
+| `errored.tfstate` | Terraform writes this to the working directory when it can't save state to its backend, for example a run that lost HCP mid-apply. It is raw state, and may be newer than HCP's last copy. |
+| CI artifacts / logs | Some pipelines archive plan/state JSON. A **saved plan file (`.tfplan`) holds every input variable value in plaintext, sensitive ones included** (checked on Terraform 1.13.3). It isn't state, but it's a secret to rotate and protect. |
+| Terraform Enterprise backups | The `/_backup/api/v1/backup` blob is encrypted with your password and only restores into a new TFE installation. Restore it to a temporary TFE, then `state pull` from there. |
 | HYOK (hold-your-own-key) users | **Treat as unavailable while HCP Terraform is down; plan for Path B.** HCP Terraform stores both the encrypted data key (DEK) and the encrypted state, and decrypted state can only be downloaded through the HCP Terraform API or CLI, via your HCP agent and KMS. Your KMS key alone recovers nothing. Doc-checked: [HYOK concepts](https://developer.hashicorp.com/terraform/cloud-docs/hold-your-own-key/concepts), 2026-12-13. |
 | Vendor support | Reports exist of HashiCorp/IBM support sending state on request. Unconfirmed in the bulletin; do not plan around it. |
 | `.terraform/` on laptops | With a `cloud` block this holds no state. Do not count on it. |

@@ -32,9 +32,10 @@ type DiscoverEvidence struct {
 }
 
 type discoverOpts struct {
-	repos   []string
-	backups string
-	dryRun  bool
+	repos    []string
+	backups  string
+	explicit []string
+	dryRun   bool
 }
 
 func newDiscoverCmd(g *globals) *cobra.Command {
@@ -53,7 +54,8 @@ func newDiscoverCmd(g *globals) *cobra.Command {
 	}
 	f := cmd.Flags()
 	f.StringArrayVar(&o.repos, "repo", nil, "repo checkout to scan, as path or path=url (repeatable; required)")
-	f.StringVar(&o.backups, "backups", "", "directory of state backups (optional; without it every workspace is reconstruct)")
+	f.StringVar(&o.backups, "backups", "", "directory of state backups, searched recursively (optional; without it every workspace is reconstruct)")
+	f.StringArrayVar(&o.explicit, "backup", nil, "one backup for one workspace, as <workspace>=<file> (repeatable); for files whose name and directory don't say which workspace")
 	f.BoolVar(&o.dryRun, "dry-run", false, "print what would be added; change nothing")
 	return cmd
 }
@@ -107,13 +109,32 @@ func runDiscover(ctx context.Context, cmd *cobra.Command, g *globals, o *discove
 		configs, skipped = append(configs, cs...), append(skipped, sk...)
 	}
 
-	backups := map[string][]discover.Backup{}
+	var backups []discover.Backup
 	if o.backups != "" {
 		b, sk, err := discover.ScanBackups(o.backups)
 		if err != nil {
 			return toolErr("scan backups: %w", err)
 		}
 		backups, skipped = b, append(skipped, sk...)
+	}
+	for _, spec := range o.explicit {
+		ws, file, ok := strings.Cut(spec, "=")
+		if !ok || ws == "" || file == "" {
+			return toolErr("--backup %q: want <workspace>=<file>", spec)
+		}
+		b, err := discover.ReadBackup(file)
+		if err != nil {
+			return toolErr("--backup %s: cannot read the file", ws)
+		}
+		b.Names, b.Explicit = []string{ws}, true
+		// An explicit mapping replaces any name-based one for the same file.
+		kept := backups[:0]
+		for _, o := range backups {
+			if o.File != b.File {
+				kept = append(kept, o)
+			}
+		}
+		backups = append(kept, b)
 	}
 
 	r := discover.Build(configs, backups, root, m.Engine.Version, m.Workspaces)
@@ -138,7 +159,7 @@ func runDiscover(ctx context.Context, cmd *cobra.Command, g *globals, o *discove
 				continue
 			}
 			ev := DiscoverEvidence{Schema: DiscoverEvidenceSchema, Workspace: c.Name, GeneratedAt: t.UTC(), Groundstate: Version,
-				Repo: c.Workspace.Repo, Path: c.Workspace.Path, Candidate: c, Backups: backups[c.Name]}
+				Repo: c.Workspace.Repo, Path: c.Workspace.Path, Candidate: c, Backups: c.Considered}
 			rel, err := evidence.Write(root, c.Name, "discover", t, ev)
 			if err != nil {
 				return toolErr("workspace %q: write evidence: %w", c.Name, err)
