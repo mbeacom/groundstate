@@ -3,6 +3,8 @@ package state
 import (
 	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -204,5 +206,24 @@ func TestEmptyMeansNoResourcesAndNoOutputs(t *testing.T) {
 	src := snap(t, stateJSON(t, "L", 1, "1.13.3", "a"))
 	if d := Decide(Input{Source: src, Target: &s, EngineVersion: "1.13.3"}); d.Action != ActionRefuse {
 		t.Fatalf("output-only foreign target: %+v", d)
+	}
+}
+
+func TestInspectDetectsOpenTofuEncryption(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("testdata", "opentofu_encrypted_state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := Inspect(raw)
+	if !errors.Is(err, ErrEncrypted) {
+		t.Fatalf("err = %v, want ErrEncrypted", err)
+	}
+	if s.Lineage == "" || s.Serial != 1 || s.PayloadHash != "" {
+		t.Fatalf("snapshot = %+v", s)
+	}
+	f := &fakeBackend{}
+	r := move(t, f, raw)
+	if r.Outcome != OutcomeBlocked || f.pushes != 0 || !strings.Contains(r.Reason, "decrypt it outside groundstate") {
+		t.Fatalf("move: %+v", r)
 	}
 }

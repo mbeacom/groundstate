@@ -183,3 +183,23 @@ func TestInvariant4_ReplacedBlockValuesNotInResult(t *testing.T) {
 		t.Fatalf("marker survives: %s", b)
 	}
 }
+
+func TestFindBinding(t *testing.T) {
+	tests := map[string]Binding{
+		"cloud_block":         {Kind: "cloud", Organization: "contoso", Workspace: "payments-core-prod"},
+		"remote_backend":      {Kind: "remote", Organization: "contoso", Workspace: "payments-core-prod"},
+		"remote_prefix":       {Kind: "remote", Organization: "contoso", Problem: "the HCP binding uses workspaces prefix/tags, so one config serves several HCP workspaces; split them by hand"},
+		"cloud_no_workspaces": {Kind: "cloud", Organization: "contoso", Problem: "the HCP binding has no workspaces block; the workspace is chosen at run time (TF_WORKSPACE)"},
+		"vcs_driven":          {},
+		"already_rewritten":   {Kind: "azurerm"},
+		"two_bindings":        {Kind: "remote", Problem: "several cloud/backend blocks"},
+	}
+	for name, want := range tests {
+		t.Run(name, func(t *testing.T) {
+			got, err := FindBinding(filepath.Join("testdata", name, "in"))
+			if err != nil || got != want {
+				t.Fatalf("got %+v, %v\nwant %+v", got, err, want)
+			}
+		})
+	}
+}

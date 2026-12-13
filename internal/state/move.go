@@ -60,6 +60,9 @@ type MoveInput struct {
 // source, and payload hash.
 func Move(ctx context.Context, p Pusher, in MoveInput) (MoveResult, error) {
 	src, err := Inspect(in.Source)
+	if errors.Is(err, ErrEncrypted) {
+		return MoveResult{Outcome: OutcomeBlocked, Reason: "source " + ErrEncrypted.Error()}, nil
+	}
 	if err != nil {
 		return MoveResult{Outcome: OutcomeBlocked, Reason: "source is not a usable state file"}, nil
 	}

@@ -41,6 +41,11 @@ type Snapshot struct {
 // it never include state content.
 var ErrNotState = errors.New("not a usable state file")
 
+// ErrEncrypted means the state is an OpenTofu encrypted envelope. Only its
+// lineage and serial are readable. groundstate does not decrypt state
+// (ADR-0006 item 3 is open), so it must be decrypted outside the tool.
+var ErrEncrypted = errors.New("state is encrypted (OpenTofu state encryption); groundstate cannot read it, decrypt it outside groundstate first")
+
 // Inspect parses raw state bytes into a Snapshot.
 func Inspect(raw []byte) (Snapshot, error) {
 	dec := json.NewDecoder(bytes.NewReader(raw))
@@ -52,6 +57,15 @@ func Inspect(raw []byte) (Snapshot, error) {
 	}
 
 	var s Snapshot
+	if _, enc := doc["encryption_version"]; enc {
+		s.Lineage, _ = doc["lineage"].(string)
+		if n, ok := doc["serial"].(json.Number); ok {
+			if v, err := n.Int64(); err == nil && v >= 0 {
+				s.Serial = uint64(v)
+			}
+		}
+		return s, ErrEncrypted
+	}
 	v, ok := doc["version"].(json.Number)
 	if !ok {
 		return Snapshot{}, fmt.Errorf("%w: missing version", ErrNotState)

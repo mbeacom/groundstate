@@ -167,3 +167,14 @@ func TestParseStateSource(t *testing.T) {
 		}
 	}
 }
+
+func TestValidateRejectsSharedBlob(t *testing.T) {
+	m, err := Load(filepath.Join("testdata", "valid.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.Workspaces[1].Container, m.Workspaces[1].Key = m.Workspaces[0].Container, m.Workspaces[0].Key
+	if err := m.Validate(); err == nil || !strings.Contains(err.Error(), "already used by workspace") {
+		t.Fatalf("err = %v", err)
+	}
+}
