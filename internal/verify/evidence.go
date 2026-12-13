@@ -3,8 +3,6 @@ package verify
 import (
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
-	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -12,6 +10,7 @@ import (
 	"time"
 
 	"github.com/mbeacom/groundstate/internal/engine"
+	"github.com/mbeacom/groundstate/internal/evidence"
 )
 
 // EvidenceSchema versions the evidence file format.
@@ -74,31 +73,9 @@ func NewEvidence(workspace, dir, groundstateVersion, engineName, engineVersion s
 	return e
 }
 
-// Write stores evidence under root/evidence/<workspace>/<timestamp>.json with
-// owner-only permissions and returns the path relative to root, which is what
-// the manifest records. evidence/ is gitignored.
+// Write stores the evidence under root (see evidence.Write).
 func (e Evidence) Write(root string) (string, error) {
-	if strings.ContainsAny(e.Workspace, `/\`) || e.Workspace == "" || e.Workspace == "." || e.Workspace == ".." {
-		return "", fmt.Errorf("workspace name %q cannot be used as a directory", e.Workspace)
-	}
-	rel := filepath.ToSlash(filepath.Join("evidence", e.Workspace, e.GeneratedAt.Format("2006-01-02T15-04-05Z")+".json"))
-	full := filepath.Join(root, filepath.FromSlash(rel))
-	if err := os.MkdirAll(filepath.Dir(full), 0o700); err != nil {
-		return "", err
-	}
-	b, err := json.MarshalIndent(e, "", "  ")
-	if err != nil {
-		return "", err
-	}
-	f, err := os.OpenFile(full, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-	if err != nil {
-		return "", err
-	}
-	if _, err := f.Write(append(b, '\n')); err != nil {
-		f.Close()
-		return "", err
-	}
-	return rel, f.Close()
+	return evidence.Write(root, e.Workspace, "verify", e.GeneratedAt, e)
 }
 
 func gitDirty(dir string) bool {

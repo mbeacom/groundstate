@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -163,5 +164,64 @@ func TestExecBackendRecord(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(work, ".terraform", "terraform.tfstate")); err != nil {
 		t.Fatalf("%s did not write a backend record: %v", e.Name, err)
+	}
+}
+
+type cmdLog struct{ lines []string }
+
+func (c *cmdLog) Printf(f string, a ...any) { c.lines = append(c.lines, fmt.Sprintf(f, a...)) }
+
+// Pull and push against a real local backend on both engines, and prove the
+// push command line takes the lock and never forces (ADR-0004 invariant 5).
+func TestInvariant5_ExecStatePushLocksAndNeverForces(t *testing.T) {
+	_, path := engineUnderTest(t)
+	ctx := context.Background()
+	work := copyDir(t, filepath.Join("testdata", "localbackend"))
+	x, err := New(work, path, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	log := &cmdLog{}
+	x.SetLogger(log)
+	if err := x.Init(ctx); err != nil {
+		t.Fatalf("init: %v", err.(*Error).Detail)
+	}
+	if got, err := x.StatePull(ctx); err != nil || len(got) != 0 {
+		t.Fatalf("empty pull = %q, %v", got, err)
+	}
+
+	src := filepath.Join(t.TempDir(), "src.tfstate")
+	state := `{"version":4,"terraform_version":"1.0.0","serial":3,"lineage":"lin-1","outputs":{},"resources":[]}`
+	if err := os.WriteFile(src, []byte(state), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := x.StatePush(ctx, src); err != nil {
+		t.Fatalf("push: %v", err.(*Error).Detail)
+	}
+	got, err := x.StatePull(ctx)
+	if err != nil || !strings.Contains(string(got), `"lin-1"`) {
+		t.Fatalf("pull after push = %q, %v", got, err)
+	}
+
+	// Record, don't assert, whether the engine itself refuses a lower serial.
+	// Terraform 1.13.3 on the local backend accepts it and rolls the state
+	// back, so groundstate's own decision table (state.Decide) is the only
+	// guard that can be relied on. See spec §4.2.
+	lower := `{"version":4,"terraform_version":"1.0.0","serial":1,"lineage":"lin-1","outputs":{},"resources":[]}`
+	os.WriteFile(src, []byte(lower), 0o600)
+	t.Logf("engine refuses lower serial on local backend: %v", x.StatePush(ctx, src) != nil)
+
+	var pushes int
+	for _, l := range log.lines {
+		if !strings.Contains(l, " state push ") {
+			continue
+		}
+		pushes++
+		if !strings.Contains(l, "-lock=true") || strings.Contains(l, "-force") {
+			t.Fatalf("push command line: %s", l)
+		}
+	}
+	if pushes != 2 {
+		t.Fatalf("saw %d push commands in log: %v", pushes, log.lines)
 	}
 }
