@@ -74,7 +74,7 @@ workspaces:
       reason: ""       # required when phase is failed or blocked
       updatedAt: 2026-12-14T15:02:11Z
       plan:
-        terraformExitCode: 2        # raw, informational only (see §4.1)
+        classification: clean       # clean | import-only | dirty (see §4.1)
         imports: 0
         blocking: 0                 # count of non-allowlisted resource_changes
       evidence: evidence/payments-core-prod/2026-12-14T15-02Z.json
@@ -99,7 +99,7 @@ The manifest schema is versioned. Generate a JSON Schema from Go types for edito
 
 - Any phase can go to `failed` (a gate tripped or a command errored) or `blocked` (needs a human, for example an ambiguous match or a `move` refusal). Both require a non-empty `status.reason`.
 - Re-running the command that failed retries from the last good phase. Only a strategy change resets `phase` to `planned`.
-- In M1, `target` is satisfied when the backend container already exists and is recorded. Provisioning comes in M2.
+- In M1, `target` runs in check-only mode: it confirms the container exists and the identity can read it, then records `targeted`. Provisioning (`target --apply`) comes in M2.
 
 **`stateSource` schemes.**
 
@@ -198,9 +198,9 @@ These restate [ADR-0004](adr/0004-safety-invariants.md), which governs if the tw
 | `3` | No workspace `failed`, but at least one ended `blocked` |
 
 - If both 2 and 3 apply, the code is `2`.
-- `--output json` prints one result object per workspace: `name`, `phase`, `classification`, `terraformExitCode`, `blocking[]` (addresses only), `evidence`.
+- `--output json` prints one result object per workspace: `name`, `phase`, `classification`, `blocking[]` (addresses only), `evidence`.
 
-**Evidence.** Each run writes `evidence/<workspace>/<UTC timestamp>.json` containing:
+**Evidence.** Evidence files live under `evidence/`, which is gitignored (`.gitignore`, `SECURITY.md`); only their paths go in the manifest. Each run writes `evidence/<workspace>/<UTC timestamp>.json` containing:
 - Terraform version
 - provider lock hashes
 - commit SHA
@@ -212,10 +212,11 @@ These restate [ADR-0004](adr/0004-safety-invariants.md), which governs if the tw
 
 `move` writes state only through `terraform state push` (via `terraform-exec`) against the configured `azurerm` backend. That way it inherits Terraform's blob-lease locking and its lineage and serial checks. It never writes the blob directly.
 
+**Working directory.** `move` runs in a scratch directory (`.groundstate/work/<workspace>/`, gitignored) that contains only the generated `backend "azurerm"` block. It never runs in the repo. So `move` doesn't depend on the repo's `cloud {}` block being rewritten first, and `moved` precedes `rewritten` in §3.1. (`state push` from a backend-only directory was observed working on Terraform 1.13.3; azurerm needs a sandbox run.)
+
 **Pre-checks**, any of which → `blocked`:
 - The source parses as state format version 4.
 - The source `terraform_version` ≤ the pinned Terraform CLI.
-- The workspace's config no longer contains a `cloud {}` or `backend "remote"` block. If it does, `rewrite` must run first, or `move` uses a temporary override file outside the repo.
 
 **Decision table** (S = source, T = current target):
 
@@ -224,7 +225,7 @@ These restate [ADR-0004](adr/0004-safety-invariants.md), which governs if the tw
 | no | — | — | — | push |
 | yes | equal | S > T | — | push |
 | yes | equal | S = T | identical (SHA-256 of normalized JSON) | no-op; phase `moved` (idempotent re-run) |
-| yes | equal | S = T | differs | refuse → `blocked` |
+| yes | equal | S = T | differs | refuse → `blocked`; `--force` does **not** override this |
 | yes | equal | S < T | — | refuse → `blocked`, unless `--force` |
 | yes | differs | any | — | refuse → `blocked`, unless `--force` |
 
@@ -232,9 +233,9 @@ Terraform's own `state push` enforces the same refusals (observed on Terraform 1
 
 `--force`:
 - applies to one workspace at a time and can't be combined with a multi-workspace filter
-- first downloads the current target to `evidence/<workspace>/pre-force-<timestamp>.tfstate`, kept local and never committed
-- relies on the container's blob versioning as the restore path
-- records the override and its operator in evidence
+- requires blob versioning to be enabled on the account (§2 of the playbook); if it isn't, `move` refuses
+- records the current target blob's **version ID** before pushing, as the restore point. It never copies raw state into `evidence/` (invariant 4).
+- records the override, the version ID and the operator in evidence
 
 After a push, `move` re-pulls the state and checks that the lineage, serial and resource address set match the source before recording `moved`.
 
@@ -284,7 +285,7 @@ The matcher is the core IP. It needs a strong fixture-based test corpus.
 
 | Milestone | Contents | Exit criteria |
 | --- | --- | --- |
-| M0 | Playbook published; repo scaffold; ADRs 0001–0005 (0002–0004 accepted before M1 starts) | Playbook validated in a sandbox |
+| M0 | Playbook published; repo scaffold; ADRs 0001–0005 | Playbook validated in a sandbox |
 | M1 (spike, ~2 weeks) | `discover` (offline + HCP), manifest, `rewrite`, `move`, `verify` | One sample workspace reaches `verified` |
 | M2 | `target` (backend + federated identity + GH Actions) | Pipeline-run plan exit 0 |
 | M3 | `reconstruct` v1 + matcher corpus | ≥80% auto-match on the sample estate, zero false matches |
@@ -301,4 +302,3 @@ The matcher is the core IP. It needs a strong fixture-based test corpus.
 - Multi-cloud workspaces (AWS/GCP resources alongside Azure) — report only?
 - ADR-0004 invariant 3 lists `update`/`replace`/`delete`. §4.1 also blocks `create` and `forget`. Confirm the allowlist reading, or amend through a superseding ADR.
 - `target --apply` (M2) provisions backend resources. Is that inside invariant 2's "only `apply` an import-only plan"? Proposed reading: invariant 2 governs the *migrated workspaces'* state. Bootstrapping the backend is a separate, explicitly flagged operation with its own state.
-- `move` before `rewrite`: is a temporary backend override file acceptable, or must `rewrite` always come first?

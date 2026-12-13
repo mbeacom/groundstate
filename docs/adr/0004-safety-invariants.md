@@ -84,7 +84,7 @@ Plan-JSON checks remain the right *mechanism* for invariant 3. Option C is about
 - Easier: a risk reviewer can cite five named guarantees and their tests.
 - Harder: some migrations need human intervention. This is intended.
 - Harder: each invariant needs a dedicated test that fails if it's violated (AGENTS.md non-negotiable).
-- Relationship to the spec: spec §4 "Safety invariants" restates this list and adds the idempotency requirement from ADR-0003. Spec §4.1 (`verify` contract) and §4.2 (`move` rules) define how invariants 3 and 5 are evaluated. If the spec and this record disagree, this record governs until it's superseded.
+- Relationship to the spec: spec §4 "Safety invariants" restates this list and adds the idempotency requirement from ADR-0003. Spec §4.1 (`verify` contract) and §4.2 (`move` rules) define how invariants 3 and 5 are evaluated.
 - **How we would know this was wrong:**
   - Any unplanned destroy or replace during a design-partner migration.
   - Or an invariant test that can be deleted or weakened without CI failing.

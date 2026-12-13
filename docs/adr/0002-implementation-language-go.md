@@ -77,7 +77,7 @@ Use Go.
 ### Option D: Python
 
 **Pros:** fast to prototype; Azure SDK is GA.
-**Cons:** No maintained library writes HCL while preserving comments (`python-hcl2` parses but doesn't round-trip). No official HCP Terraform client. Shipping a single binary is awkward (PyInstaller).
+**Cons:** We found no maintained library that edits HCL while preserving comments (`python-hcl2` is a parser; its round-trip support was not evaluated). No official HCP Terraform client. Shipping a single binary is awkward (PyInstaller).
 
 ### Option E: Do nothing (playbook plus shell scripts only)
 
