@@ -153,6 +153,7 @@ All commands support `--manifest`, `--dry-run`, `--output json|table`, and `--wo
 | `reconstruct` | Azure (Resource Graph + aztft type mapping) + repo config | `imports.tf` per workspace | Generates import blocks mapped to existing config addresses; never writes resource config. |
 | `rewrite` | repo | working-tree edit (M1); branch + PR later | `rewrite --workspace <name> --checkout <clone>`: HCL rewrite preserving comments/formatting, per §4.3. |
 | `verify` | target | evidence pack | `verify run --workspace <name> --checkout <clone>` runs `init -reconfigure`, `plan -out`, and `show -json` in `<clone>/<path>`; classifies per §4.1. Zero changes are required to reach `verified`. `verify classify <plan.json>` classifies offline and changes nothing. |
+| `secrets inventory` | repo config, tfvars, state source | evidence only | Names-only inventory and rotation report, per §4.5 (ADR-0008, proposed). |
 | `report` | manifest + evidence | Markdown/HTML exit-plan report | Built for a risk reviewer. |
 
 ### Safety invariants
@@ -360,6 +361,28 @@ groundstate reads only the lineage and serial of an encrypted file and never dec
 **Writes.** New workspaces are appended at phase `discovered` with container from the workspace name, and key `terraform.tfstate`. Workspaces already in the manifest are not changed, so re-running is safe. The whole manifest must validate before it is saved; validation now also rejects two non-`defer` workspaces on the same container/key. Each added workspace gets `-discover.json` evidence: the candidate, the chosen backup and every backup considered, as metadata only. `--dry-run` prints the proposal and writes nothing; `-o json` includes each candidate's full workspace entry.
 
 **Stale backups.** A backup is a point-in-time copy. After a move, `verify` catches drift made since the backup; that is the intended safety net, not a reason to trust the backup.
+
+### 4.5 `secrets inventory` (ADR-0008, proposed)
+
+`secrets inventory --workspace <name> --checkout <clone>` lists, per workspace, what the pipeline must supply and what must be rotated. It reads the root module (`terraform-config-inspect`), the `*.tfvars`/`*.tfvars.json` files beside it, and the manifest's `stateSource`. It **never reads, keeps or prints a value**: variable defaults and descriptions and tfvars values are never copied, and state is decoded into types with no field for attribute or output values. It changes nothing: not the manifest, not Azure. It writes `-secrets.json` evidence.
+
+| Item | From | Rotation |
+|---|---|---|
+| declared variable, `sensitive = true` or a secret-like name (`password`, `token`, `api_key`, …) | `variable` blocks | `rotate-at-source`, with a proposed Key Vault secret `<workspace>--<variable>` and `TF_VAR_<variable>` wiring |
+| other declared variable | `variable` blocks + tfvars | `none`; says whether a default or a tfvars file supplies it, or that the value lived in HCP and must be re-entered |
+| name set in tfvars but not declared | tfvars | `rotate-at-source` (sensitivity unknown counts as secret) |
+| provider credentials (`azurerm`/`azuread`/`azapi` → `ARM_*` and OIDC, plus `github`, `tfe` and others; unlisted providers → `unknown`) | providers | `rotate-in-entra` or `rotate-at-source` |
+| resource with `sensitive_attributes`, or a known secret-bearing type (`random_password`, `tls_private_key`, `azuread_application_password`, storage, Cosmos DB, Redis, ACR keys, …) | state | per type; `unknown` when only `sensitive_attributes` say so. Paths only; index keys render as `[*]` |
+| sensitive output | state | `none` (consumers need the new value) |
+| the state backup itself | `stateSource` | `protect` |
+
+The report is marked **incomplete** when:
+- there's no readable state (missing, JSON export, or encrypted)
+- the state was written by Terraform older than 0.15, which has no `sensitive_attributes`
+- a tfvars file doesn't parse
+- the module calls child modules, which aren't scanned
+
+Tests feed a marker through every source and assert it reaches no report, table, JSON or evidence. No act-mode: groundstate doesn't rotate, delete credentials or write to Key Vault (ADR-0008 §3).
 
 ## 5. Reconstruct algorithm (v1)
 
