@@ -21,3 +21,6 @@ coverage.out
 node_modules/
 .DS_Store
 .env
+
+# groundstate manifest lock (a stale one means a run crashed; see `verify run`)
+*.yaml.lock
