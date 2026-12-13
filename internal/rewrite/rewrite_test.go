@@ -1,6 +1,7 @@
 package rewrite
 
 import (
+	"encoding/json"
 	"flag"
 	"os"
 	"path/filepath"
@@ -44,7 +45,11 @@ func TestGolden(t *testing.T) {
 		{"remote_backend", OutcomeRewrite, `replaced backend "remote"`, []string{"backend.tf"}, 0},
 		{"vcs_driven", OutcomeRewrite, "added backend", []string{"versions.tf"}, 0},
 		{"no_terraform_block", OutcomeRewrite, "created backend.tf", []string{"backend.tf"}, 0},
-		{"remote_state_warning", OutcomeRewrite, "replaced cloud", []string{"main.tf"}, 2},
+		{"remote_state_warning", OutcomeRewrite, "replaced cloud", []string{"main.tf"}, 3}, // +1: binds "app"
+		{"remote_prefix", OutcomeBlocked, "prefix/tags", nil, 0},
+		{"cloud_tags", OutcomeBlocked, "prefix/tags", nil, 0},
+		{"cloud_no_workspaces", OutcomeBlocked, "TF_WORKSPACE", nil, 0},
+		{"tofu_file", OutcomeBlocked, "OpenTofu-specific", nil, 0},
 		{"already_rewritten", OutcomeNoop, "already uses", nil, 0},
 		{"azurerm_mismatch", OutcomeBlocked, "does not match", nil, 0},
 		{"s3_backend", OutcomeBlocked, `backend "s3"`, nil, 0},
@@ -55,7 +60,7 @@ func TestGolden(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			dir := copyIn(t, tt.name)
 			before := snapshot(t, dir)
-			r, err := Plan(dir, cfg)
+			r, err := Plan(dir, cfg, "payments-core-prod")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -99,7 +104,7 @@ func TestGolden(t *testing.T) {
 			}
 			// Idempotent: planning again after Apply is a no-op.
 			if tt.outcome == OutcomeRewrite {
-				again, err := Plan(dir, cfg)
+				again, err := Plan(dir, cfg, "payments-core-prod")
 				if err != nil || again.Outcome != OutcomeNoop {
 					t.Fatalf("second plan: %+v %v", again, err)
 				}
@@ -110,7 +115,7 @@ func TestGolden(t *testing.T) {
 
 func TestApplyKeepsModeAndLeavesNoTempFiles(t *testing.T) {
 	dir := copyIn(t, "cloud_block")
-	r, _ := Plan(dir, cfg)
+	r, _ := Plan(dir, cfg, "payments-core-prod")
 	if err := Apply(dir, r); err != nil {
 		t.Fatal(err)
 	}
@@ -129,7 +134,7 @@ func TestApplyKeepsModeAndLeavesNoTempFiles(t *testing.T) {
 // Names with quotes or interpolation syntax stay inert strings.
 func TestRewriteEscapesValues(t *testing.T) {
 	dir := copyIn(t, "cloud_block")
-	r, err := Plan(dir, azure.BackendConfig{StorageAccount: "a", Container: "b", Key: `k"${file("/etc/passwd")}`})
+	r, err := Plan(dir, azure.BackendConfig{StorageAccount: "a", Container: "b", Key: `k"${file("/etc/passwd")}`}, "payments-core-prod")
 	if err != nil || r.Outcome != OutcomeRewrite {
 		t.Fatalf("%+v %v", r, err)
 	}
@@ -147,4 +152,34 @@ func snapshot(t *testing.T, dir string) string {
 		b.WriteString(e.Name() + "\x00" + string(c) + "\x00")
 	}
 	return b.String()
+}
+
+func TestSymlinkedConfigBlocks(t *testing.T) {
+	dir := copyIn(t, "cloud_block")
+	other := t.TempDir()
+	os.WriteFile(filepath.Join(other, "real.tf"), []byte("terraform {}\n"), 0o644)
+	if err := os.Symlink(filepath.Join(other, "real.tf"), filepath.Join(dir, "linked.tf")); err != nil {
+		t.Fatal(err)
+	}
+	r, err := Plan(dir, cfg, "payments-core-prod")
+	if err != nil || r.Outcome != OutcomeBlocked || !strings.Contains(r.Reason, "symlink") {
+		t.Fatalf("%+v %v", r, err)
+	}
+}
+
+// ADR-0004 invariant 4: values inside the replaced block (a token, say) are
+// dropped from the file and never appear in the result, which is evidence.
+func TestInvariant4_ReplacedBlockValuesNotInResult(t *testing.T) {
+	const marker = "hunter2-SUPER-SECRET"
+	dir := t.TempDir()
+	src := "terraform {\n  cloud {\n    organization = \"contoso\"\n    token        = \"" + marker + "\"\n    workspaces {\n      name = \"payments-core-prod\"\n    }\n  }\n}\n"
+	os.WriteFile(filepath.Join(dir, "main.tf"), []byte(src), 0o644)
+	r, err := Plan(dir, cfg, "payments-core-prod")
+	if err != nil || r.Outcome != OutcomeRewrite {
+		t.Fatalf("%+v %v", r, err)
+	}
+	b, _ := json.Marshal(r)
+	if strings.Contains(string(b), marker) || strings.Contains(string(r.Contents("main.tf")), marker) {
+		t.Fatalf("marker survives: %s", b)
+	}
 }

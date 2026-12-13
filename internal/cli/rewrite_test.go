@@ -8,6 +8,8 @@ import (
 	"testing"
 
 	"github.com/mbeacom/groundstate/internal/manifest"
+	"github.com/mbeacom/groundstate/internal/rewrite"
+	"github.com/mbeacom/groundstate/internal/target/azure"
 	"github.com/mbeacom/groundstate/internal/verify"
 )
 
@@ -63,14 +65,31 @@ func TestRewriteCloudBlockThenNoop(t *testing.T) {
 	if st.Phase != manifest.PhaseRewritten || !strings.HasSuffix(st.Evidence, "-rewrite.json") {
 		t.Fatalf("status = %+v", st)
 	}
-	// Uncommitted rewrite: a re-run refuses until the operator commits.
-	if code, _, _ := run(t, "rewrite", "--manifest", mpath, "--checkout", co, "--workspace", ws); code != verify.ExitToolError {
-		t.Fatalf("re-run on dirty tree: exit %d", code)
-	}
-	git(t, co, "commit", "-q", "-am", "rewrite")
-	code, out, _ = run(t, "rewrite", "--manifest", mpath, "--checkout", co, "--workspace", ws)
+	// Re-run with the edit still uncommitted: a no-op writes nothing, so
+	// it needs no clean tree (ADR-0003 idempotent re-runs).
+	code, out, errs = run(t, "rewrite", "--manifest", mpath, "--checkout", co, "--workspace", ws)
 	if code != 0 || !strings.Contains(out, "already uses") {
-		t.Fatalf("committed re-run: exit %d\n%s", code, out)
+		t.Fatalf("uncommitted re-run: exit %d\n%s%s", code, out, errs)
+	}
+	if st := status(t, mpath); st.Phase != manifest.PhaseRewritten {
+		t.Fatalf("status = %+v", st)
+	}
+}
+
+// A crash after the files were written but before the manifest was saved
+// leaves edited files and phase moved; the retry must complete.
+func TestRewriteRecoversFromCrashAfterApply(t *testing.T) {
+	mpath, co, dir := setupRewrite(t, manifest.PhaseMoved, "cloud_block", true)
+	// Simulate: files edited (uncommitted), manifest still at moved.
+	m, _ := manifest.Load(mpath)
+	w := m.Workspaces[0]
+	r, err := rewrite.Plan(dir, azure.BackendConfig{StorageAccount: m.Target.Backend.StorageAccount, Container: w.Container, Key: w.Key}, w.Name)
+	if err != nil || rewrite.Apply(dir, r) != nil {
+		t.Fatal(err)
+	}
+	code, out, errs := run(t, "rewrite", "--manifest", mpath, "--checkout", co, "--workspace", wsName(t, mpath))
+	if code != 0 || status(t, mpath).Phase != manifest.PhaseRewritten {
+		t.Fatalf("exit %d\n%s%s", code, out, errs)
 	}
 }
 
@@ -136,5 +155,37 @@ func TestRewriteRefusals(t *testing.T) {
 				t.Fatal("refusal changed something")
 			}
 		})
+	}
+}
+
+func TestRewriteJSONIncludesWarnings(t *testing.T) {
+	mpath, co, _ := setupRewrite(t, manifest.PhaseMoved, "remote_state_warning", true)
+	code, out, _ := run(t, "-o", "json", "rewrite", "--manifest", mpath, "--checkout", co, "--workspace", wsName(t, mpath))
+	if code != 0 || !strings.Contains(out, `"warnings"`) || !strings.Contains(out, "tfe_outputs") {
+		t.Fatalf("exit %d\n%s", code, out)
+	}
+}
+
+// ADR-0004 invariant 4 through the CLI: a token inside the replaced cloud
+// block reaches neither evidence, manifest nor output.
+func TestInvariant4_RewriteCLIDropsBindingValues(t *testing.T) {
+	mpath, co, dir := setupRewrite(t, manifest.PhaseMoved, "cloud_block", false)
+	src := "terraform {\n  cloud {\n    organization = \"contoso\"\n    token        = \"" + leak + "\"\n    workspaces {\n      name = \"payments-core-prod\"\n    }\n  }\n}\n"
+	os.WriteFile(filepath.Join(dir, "main.tf"), []byte(src), 0o644)
+	git(t, co, "init", "-q")
+	git(t, co, "add", "-A")
+	git(t, co, "commit", "-q", "-m", "init")
+	code, out, errs := run(t, "-o", "json", "rewrite", "--manifest", mpath, "--checkout", co, "--workspace", wsName(t, mpath))
+	if code != 0 {
+		t.Fatalf("exit %d %s", code, errs)
+	}
+	st := status(t, mpath)
+	mb, _ := os.ReadFile(mpath)
+	eb, _ := os.ReadFile(filepath.Join(filepath.Dir(mpath), st.Evidence))
+	fb, _ := os.ReadFile(filepath.Join(dir, "main.tf"))
+	for where, s := range map[string]string{"manifest": string(mb), "evidence": string(eb), "stdout": out, "stderr": errs, "main.tf": string(fb)} {
+		if strings.Contains(s, leak) {
+			t.Fatalf("%s still contains the token", where)
+		}
 	}
 }

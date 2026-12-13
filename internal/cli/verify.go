@@ -41,6 +41,7 @@ type wsResult struct {
 	Blocking       []string       `json:"blocking"`
 	Evidence       string         `json:"evidence,omitempty"`
 	Reason         string         `json:"reason,omitempty"`
+	Warnings       []string       `json:"warnings,omitempty"`
 }
 
 func newVerifyRunCmd(g *globals) *cobra.Command {

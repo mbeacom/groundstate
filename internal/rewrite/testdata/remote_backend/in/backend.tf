@@ -4,7 +4,7 @@ terraform {
     organization = "contoso"
 
     workspaces {
-      prefix = "payments-"
+      name = "payments-core-prod"
     }
   }
 }

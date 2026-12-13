@@ -71,8 +71,10 @@ type binding struct {
 	kind  string // "cloud", or the backend label
 }
 
-// Plan computes the rewrite for dir without writing anything.
-func Plan(dir string, cfg azure.BackendConfig) (Result, error) {
+// Plan computes the rewrite for dir without writing anything. workspace is
+// the manifest workspace name, used to warn when the HCP binding names a
+// different workspace.
+func Plan(dir string, cfg azure.BackendConfig, workspace string) (Result, error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return Result{}, err
@@ -80,7 +82,21 @@ func Plan(dir string, cfg azure.BackendConfig) (Result, error) {
 	var files []*parsed
 	for _, e := range entries {
 		name := e.Name()
-		if e.IsDir() || e.Type()&os.ModeSymlink != 0 {
+		if e.IsDir() {
+			continue
+		}
+		if strings.HasSuffix(name, ".tofu") || strings.HasSuffix(name, ".tofu.json") {
+			// OpenTofu loads these and a .tofu file overrides the .tf of the
+			// same name; editing only the .tf side could be silently ignored.
+			return blocked(name + " is OpenTofu-specific configuration; rewrite it by hand"), nil
+		}
+		isConfig := strings.HasSuffix(name, ".tf") || strings.HasSuffix(name, ".tf.json")
+		if isConfig && e.Type()&os.ModeSymlink != 0 {
+			// Editing through or around a symlink could change another
+			// directory's config, or miss a binding.
+			return blocked(name + " is a symlink; rewrite it by hand"), nil
+		}
+		if !e.Type().IsRegular() {
 			continue
 		}
 		if strings.HasSuffix(name, ".tf.json") {
@@ -156,6 +172,13 @@ func Plan(dir string, cfg azure.BackendConfig) (Result, error) {
 		return blocked("an azurerm backend block exists but does not match the manifest target"), nil
 	case len(bindings) == 1 && (bindings[0].kind == "cloud" || bindings[0].kind == "remote"):
 		b := bindings[0]
+		name, why := boundWorkspace(b.block)
+		if why != "" {
+			return blocked(why), nil
+		}
+		if name != workspace {
+			warnings = append(warnings, fmt.Sprintf("%s binds HCP workspace %q but the manifest workspace is %q; check its path", b.f.rel, name, workspace))
+		}
 		res.Replaced = "cloud"
 		if b.kind == "remote" {
 			res.Replaced = `backend "remote"`
@@ -258,6 +281,32 @@ func setAttrs(body *hclwrite.Body, cfg azure.BackendConfig) {
 	body.SetAttributeValue("container_name", cty.StringVal(cfg.Container))
 	body.SetAttributeValue("key", cty.StringVal(cfg.Key))
 	body.SetAttributeValue("use_azuread_auth", cty.True)
+}
+
+// boundWorkspace returns the single HCP workspace a cloud/remote block binds,
+// or a reason to block. prefix (remote) and tags (cloud) bind several
+// workspaces through CLI workspace selection, and a missing name means the
+// workspace is chosen at run time (TF_WORKSPACE); one azurerm key cannot
+// stand for either without guessing.
+func boundWorkspace(b *hclwrite.Block) (string, string) {
+	var ws *hclwrite.Block
+	for _, inner := range b.Body().Blocks() {
+		if inner.Type() == "workspaces" {
+			ws = inner
+		}
+	}
+	if ws == nil {
+		return "", "the HCP binding has no workspaces block; the workspace is chosen at run time (TF_WORKSPACE)"
+	}
+	body := ws.Body()
+	if body.GetAttribute("prefix") != nil || body.GetAttribute("tags") != nil {
+		return "", "the HCP binding uses workspaces prefix/tags, so one config serves several HCP workspaces; split them by hand"
+	}
+	name, ok := literal(body.GetAttribute("name"))
+	if !ok {
+		return "", "the HCP binding has no literal workspaces.name"
+	}
+	return name, ""
 }
 
 // matches reports whether an existing azurerm block targets cfg. Only

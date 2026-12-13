@@ -81,6 +81,7 @@ func runRewrite(ctx context.Context, cmd *cobra.Command, g *globals, o *rewriteO
 	type job struct {
 		ws  *manifest.Workspace
 		dir string
+		r   rewrite.Result
 	}
 	var jobs []job
 	seen := map[string]bool{}
@@ -103,20 +104,27 @@ func runRewrite(ctx context.Context, cmd *cobra.Command, g *globals, o *rewriteO
 		if fi, err := os.Stat(dir); err != nil || !fi.IsDir() {
 			return toolErr("workspace %q: %s is not a directory", name, dir)
 		}
-		if err := requireCleanGit(ctx, dir); err != nil {
+		cfg := azure.BackendConfig{StorageAccount: m.Target.Backend.StorageAccount, Container: ws.Container, Key: ws.Key}
+		r, err := rewrite.Plan(dir, cfg, ws.Name)
+		if err != nil {
 			return toolErr("workspace %q: %w", name, err)
 		}
-		jobs = append(jobs, job{ws, dir})
+		// Only an edit needs a clean tree (so it is reviewable and
+		// revertible). A no-op or blocked result writes nothing, so a re-run
+		// after an uncommitted rewrite, or after a crash between writing
+		// files and saving the manifest, still completes.
+		if r.Outcome == rewrite.OutcomeRewrite && !o.dryRun {
+			if err := requireCleanGit(ctx, dir); err != nil {
+				return toolErr("workspace %q: %w", name, err)
+			}
+		}
+		jobs = append(jobs, job{ws, dir, r})
 	}
 
 	var results []wsResult
 	var outcomes []verify.Outcome
 	for _, j := range jobs {
-		cfg := azure.BackendConfig{StorageAccount: m.Target.Backend.StorageAccount, Container: j.ws.Container, Key: j.ws.Key}
-		r, err := rewrite.Plan(j.dir, cfg)
-		if err != nil {
-			return toolErr("workspace %q: %w", j.ws.Name, err)
-		}
+		r := j.r
 		if o.dryRun {
 			fmt.Fprintf(cmd.OutOrStdout(), "%s: would %s - %s\n", j.ws.Name, r.Outcome, r.Reason)
 			for _, f := range r.Files {
@@ -150,7 +158,7 @@ func runRewrite(ctx context.Context, cmd *cobra.Command, g *globals, o *rewriteO
 		if err := m.Save(g.manifest); err != nil {
 			return toolErr("save manifest: %w", err)
 		}
-		results = append(results, wsResult{Name: j.ws.Name, Phase: phase, Evidence: rel, Reason: r.Reason, Blocking: []string{}})
+		results = append(results, wsResult{Name: j.ws.Name, Phase: phase, Evidence: rel, Reason: r.Reason, Blocking: []string{}, Warnings: r.Warnings})
 		outcomes = append(outcomes, outcome)
 		if g.output != "json" {
 			fmt.Fprintf(cmd.OutOrStdout(), "%s: %s - %s\n  evidence: %s\n", j.ws.Name, phase, r.Reason, rel)

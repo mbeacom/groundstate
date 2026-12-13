@@ -284,20 +284,27 @@ After a push, `move` re-pulls the state and checks the following before recordin
 
 `rewrite` edits `<checkout>/<path>/*.tf` with `hclwrite`. It never touches state, and it doesn't commit, push or open a PR in M1; that's left to the operator.
 
-**Precondition:** the directory is inside a git work tree with no uncommitted or untracked changes under it. Then `git diff` reviews the edit and `git checkout -- .` reverts it. Otherwise exit `1`.
+**Precondition:** every selected workspace is planned before anything is written. A workspace whose plan **edits files** must sit inside a git work tree with no uncommitted or untracked changes under its path, so `git diff` reviews the edit and `git checkout -- .` reverts it; otherwise exit `1`. A no-op or blocked result writes nothing and needs no clean tree. So a re-run after an uncommitted rewrite, or after a crash between writing files and saving the manifest, completes as a no-op.
 
 | Config | Result |
 | --- | --- |
-| one `cloud {}` or `backend "remote"` in a `terraform` block | replaced **in place** by `backend "azurerm"` (storage account, container, key, `use_azuread_auth = true`). Comments and other content are kept; comments inside the replaced block are dropped |
+| one `cloud {}` or `backend "remote"` in a `terraform` block, with a literal `workspaces.name` | replaced **in place** by `backend "azurerm"` (storage account, container, key, `use_azuread_auth = true`). Comments and other content are kept; comments inside the replaced block are dropped |
 | no binding, at least one `terraform` block (VCS-driven) | `backend "azurerm"` appended to the first `terraform` block, in file-name order |
 | no `terraform` block | `backend.tf` created (blocked if a `backend.tf` already exists) |
 | `backend "azurerm"` whose literal account, container and key match the manifest | no-op, phase `rewritten` |
 | `backend "azurerm"` that doesn't match, or isn't literal | `blocked` |
+| `workspaces.prefix` (remote) or `workspaces.tags` (cloud): one config bound to several HCP workspaces | `blocked`. One azurerm key can't stand for several workspaces; split by hand |
+| no `workspaces` block or no literal `name` (workspace chosen at run time via `TF_WORKSPACE`) | `blocked` |
+| any `*.tofu` / `*.tofu.json` file (OpenTofu loads these and they override same-named `.tf` files), or a symlinked config file | `blocked` |
 | any other backend type, more than one binding, a `*.tf.json` that may hold a `terraform` block, or a file that doesn't parse | `blocked`. Nothing is written |
 
 - Rewritten files must parse before anything is written. Each file is replaced atomically and keeps its mode.
 - Golden outputs are checked with `terraform fmt` and `tofu fmt` in CI.
-- `data "terraform_remote_state"` with `backend = "remote"` and `data "tfe_outputs"` still read from HCP. They're reported as **warnings** (also in evidence) and not changed.
+- These still read from HCP, or may be wrong, so they're reported as **warnings** (also in evidence and `-o json`) and not changed:
+  - `data "terraform_remote_state"` with `backend = "remote"`
+  - `data "tfe_outputs"`
+  - a `workspaces.name` that differs from the manifest workspace, which suggests a wrong `path`
+- `terraform.workspace` references are not detected. After the move they evaluate to `default`, which shows up as a dirty `verify`.
 - Evidence (`-rewrite.json`) records paths, SHA-256 before and after, the replaced block type and warnings. It never includes file contents.
 - `--dry-run` prints the new file contents and changes nothing.
 
