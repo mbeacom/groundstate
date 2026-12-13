@@ -1,0 +1,28 @@
+# Weekly ARB queue issue: every proposed ADR with SLA state, approvals, objections.
+# Guidance: https://adrkit.dev/ci/#publish-the-arb-operations-queue
+name: adr-queue
+
+on:
+  schedule:
+    - cron: '17 13 * * 1' # Mondays 13:17 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: adr-queue
+  cancel-in-progress: false
+
+jobs:
+  arb-queue:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: mbeacom/adrkit/packages/ci/queue@2262993a6e73073fce42022a9352e7100623acfb # v0.20.1
+        with:
+          dir: docs/adr
+          issue-title: ADR ARB Queue

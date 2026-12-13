@@ -1,0 +1,45 @@
+# Decision memory gates (ADR-0001). Guidance: https://adrkit.dev/ci/
+name: adr
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: adr-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # Corpus-wide gate. The governing-decisions Action validates only *changed*
+  # records, so a malformed record elsewhere would otherwise go unnoticed.
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - name: adr lint
+        run: npx --yes @adrkit/cli@0.20.1 lint
+
+  # One maintained PR comment: which decisions govern the changed files, plus
+  # validation of any changed ADR records. Advisory marker findings never fail it.
+  governing-decisions:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: mbeacom/adrkit@2262993a6e73073fce42022a9352e7100623acfb # v0.20.1
+        with:
+          dir: docs/adr

@@ -1,0 +1,23 @@
+# Terraform state and plans can contain secrets: never commit them
+*.tfstate
+*.tfstate.*
+*.tfplan
+crash.log
+.terraform/
+*.tfvars
+!testdata/**/*.tfvars
+
+# groundstate outputs (may contain resource IDs and redacted secrets)
+evidence/
+.groundstate/
+
+# Go
+/bin/
+/dist/
+*.test
+coverage.out
+
+# Tooling
+node_modules/
+.DS_Store
+.env
