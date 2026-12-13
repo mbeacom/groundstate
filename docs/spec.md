@@ -151,7 +151,7 @@ All commands support `--manifest`, `--dry-run`, `--output json|table`, and `--wo
 | `target` | manifest | Azure resources; pipeline files; federated credentials | Emits Terraform/Bicep for the backend rather than calling ARM directly by default (`--apply` to provision). |
 | `move` | state source | target blob | Validates lineage/serial/version per §4.2; refuses to overwrite a newer serial without `--force`. |
 | `reconstruct` | Azure (Resource Graph + aztft type mapping) + repo config | `imports.tf` per workspace | Generates import blocks mapped to existing config addresses; never writes resource config. |
-| `rewrite` | repo | branch + PR | HCL rewrite preserving comments/formatting. |
+| `rewrite` | repo | working-tree edit (M1); branch + PR later | `rewrite --workspace <name> --checkout <clone>`: HCL rewrite preserving comments/formatting, per §4.3. |
 | `verify` | target | evidence pack | `verify run --workspace <name> --checkout <clone>` runs `init -reconfigure`, `plan -out`, and `show -json` in `<clone>/<path>`; classifies per §4.1. Zero changes are required to reach `verified`. `verify classify <plan.json>` classifies offline and changes nothing. |
 | `report` | manifest + evidence | Markdown/HTML exit-plan report | Built for a risk reviewer. |
 
@@ -279,6 +279,34 @@ After a push, `move` re-pulls the state and checks the following before recordin
 - the lineage matches the source
 - the serial is ≥ the source serial (exact equality isn't expected on azurerm)
 - the payload hash matches the source
+
+### 4.3 `rewrite` rules
+
+`rewrite` edits `<checkout>/<path>/*.tf` with `hclwrite`. It never touches state, and it doesn't commit, push or open a PR in M1; that's left to the operator.
+
+**Precondition:** every selected workspace is planned before anything is written. A workspace whose plan **edits files** must sit inside a git work tree with no uncommitted or untracked changes under its path, so `git diff` reviews the edit and `git checkout -- .` reverts it; otherwise exit `1`. A no-op or blocked result writes nothing and needs no clean tree. So a re-run after an uncommitted rewrite, or after a crash between writing files and saving the manifest, completes as a no-op.
+
+| Config | Result |
+| --- | --- |
+| one `cloud {}` or `backend "remote"` in a `terraform` block, with a literal `workspaces.name` | replaced **in place** by `backend "azurerm"` (storage account, container, key, `use_azuread_auth = true`). Comments and other content are kept; comments inside the replaced block are dropped |
+| no binding, at least one `terraform` block (VCS-driven) | `backend "azurerm"` appended to the first `terraform` block, in file-name order |
+| no `terraform` block | `backend.tf` created (blocked if a `backend.tf` already exists) |
+| `backend "azurerm"` whose literal account, container and key match the manifest | no-op, phase `rewritten` |
+| `backend "azurerm"` that doesn't match, or isn't literal | `blocked` |
+| `workspaces.prefix` (remote) or `workspaces.tags` (cloud): one config bound to several HCP workspaces | `blocked`. One azurerm key can't stand for several workspaces; split by hand |
+| no `workspaces` block or no literal `name` (workspace chosen at run time via `TF_WORKSPACE`) | `blocked` |
+| any `*.tofu` / `*.tofu.json` file (OpenTofu loads these and they override same-named `.tf` files), or a symlinked config file | `blocked` |
+| any other backend type, more than one binding, a `*.tf.json` that may hold a `terraform` block, or a file that doesn't parse | `blocked`. Nothing is written |
+
+- Rewritten files must parse before anything is written. Each file is replaced atomically and keeps its mode.
+- Golden outputs are checked with `terraform fmt` and `tofu fmt` in CI.
+- These still read from HCP, or may be wrong, so they're reported as **warnings** (also in evidence and `-o json`) and not changed:
+  - `data "terraform_remote_state"` with `backend = "remote"`
+  - `data "tfe_outputs"`
+  - a `workspaces.name` that differs from the manifest workspace, which suggests a wrong `path`
+- `terraform.workspace` references are not detected. After the move they evaluate to `default`, which shows up as a dirty `verify`.
+- Evidence (`-rewrite.json`) records paths, SHA-256 before and after, the replaced block type and warnings. It never includes file contents.
+- `--dry-run` prints the new file contents and changes nothing.
 
 ## 5. Reconstruct algorithm (v1)
 

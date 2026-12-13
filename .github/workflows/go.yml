@@ -72,3 +72,5 @@ jobs:
           tofu_wrapper: false
       - name: engine tests
         run: go test -count=1 -v -run 'Engine|Exec|Resolve' ./internal/engine ./internal/cli
+      - name: rewrite goldens are engine-formatted
+        run: ${{ matrix.engine }} fmt -check -recursive -diff internal/rewrite/testdata
