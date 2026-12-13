@@ -155,7 +155,7 @@ These restate [ADR-0004](adr/0004-safety-invariants.md), which governs if the tw
 
 ### 4.1 `verify` contract
 
-**Classification.** Never use `terraform plan -detailed-exitcode` to decide success. An import-only plan exits `2`, exactly like a plan with real changes (observed on Terraform 1.13.3). Instead:
+**Classification.** Never use `terraform plan -detailed-exitcode` to decide success. An import-only plan exits `2`, exactly like a plan with real changes (observed on Terraform 1.13.3 locally; the exit code doesn't depend on the backend). Instead:
 
 1. Run `terraform init -reconfigure -input=false`, then `terraform plan -input=false -lock-timeout=5m -out=<tmp>`, then `terraform show -json <tmp>`.
 2. Classify each entry of `resource_changes[]` by `change.actions`:
@@ -212,7 +212,7 @@ These restate [ADR-0004](adr/0004-safety-invariants.md), which governs if the tw
 
 `move` writes state only through `terraform state push` (via `terraform-exec`) against the configured `azurerm` backend. That way it inherits Terraform's blob-lease locking and its lineage and serial checks. It never writes the blob directly.
 
-**Working directory.** `move` runs in a scratch directory (`.groundstate/work/<workspace>/`, gitignored) that contains only the generated `backend "azurerm"` block. It never runs in the repo. So `move` doesn't depend on the repo's `cloud {}` block being rewritten first, and `moved` precedes `rewritten` in §3.1. (`state push` from a backend-only directory was observed working on Terraform 1.13.3; azurerm needs a sandbox run.)
+**Working directory.** `move` runs in a scratch directory (`.groundstate/work/<workspace>/`, gitignored) that contains only the generated `backend "azurerm"` block. It never runs in the repo. So `move` doesn't depend on the repo's `cloud {}` block being rewritten first, and `moved` precedes `rewritten` in §3.1. (`state push` from a backend-only directory was sandbox-checked on azurerm, Terraform 1.13.3.)
 
 **Pre-checks**, any of which → `blocked`:
 - The source parses as state format version 4.
@@ -223,13 +223,15 @@ These restate [ADR-0004](adr/0004-safety-invariants.md), which governs if the tw
 | T exists? | Lineage | Serial | Content | Action |
 | --- | --- | --- | --- | --- |
 | no | — | — | — | push |
-| yes | equal | S > T | — | push |
-| yes | equal | S = T | identical (SHA-256 of normalized JSON) | no-op; phase `moved` (idempotent re-run) |
+| yes | equal | any | **payload** identical | no-op; phase `moved` (idempotent re-run). Checked before any serial comparison |
+| yes | equal | S > T | payload differs | push |
 | yes | equal | S = T | differs | refuse → `blocked`; `--force` does **not** override this |
 | yes | equal | S < T | — | refuse → `blocked`, unless `--force` |
 | yes | differs | any | — | refuse → `blocked`, unless `--force` |
 
-Terraform's own `state push` enforces the same refusals (observed on Terraform 1.13.3, local backend; azurerm needs a sandbox run).
+**Payload** means the state JSON minus `serial` (and minus `terraform_version`), normalized and hashed with SHA-256.
+
+The idempotency row has to ignore serial. On azurerm, the first push into an empty key **increments the serial**: a source at serial 1 landed as serial 2, while the local backend kept 1. A naive re-run would then hit the `S < T` row and be refused. Terraform's own `state push` enforces the refusal rows (lower serial, equal serial with different content, differing lineage); all three were sandbox-checked on azurerm with Terraform 1.13.3.
 
 `--force`:
 - applies to one workspace at a time and can't be combined with a multi-workspace filter
@@ -237,12 +239,15 @@ Terraform's own `state push` enforces the same refusals (observed on Terraform 1
 - records the current target blob's **version ID** before pushing, as the restore point. It never copies raw state into `evidence/` (invariant 4).
 - records the override, the version ID and the operator in evidence
 
-After a push, `move` re-pulls the state and checks that the lineage, serial and resource address set match the source before recording `moved`.
+After a push, `move` re-pulls the state and checks the following before recording `moved`:
+- the lineage matches the source
+- the serial is ≥ the source serial (exact equality isn't expected on azurerm)
+- the payload hash matches the source
 
 ## 5. Reconstruct algorithm (v1)
 
 1. Parse the workspace config (`terraform-config-inspect` or HCL directly) into the expected resource addresses and types, expanding `count`/`for_each` where the keys are statically known.
-2. Enumerate live resources in scope with Azure Resource Graph, then use aztfexport's resource→type mapping.
+2. Enumerate live resources in scope with Azure Resource Graph, then use aztfexport's resource→type mapping. The mapping isn't 1:1: one Azure ID can yield several Terraform types (a storage account maps to `azurerm_storage_account` plus `…_queue_properties` and `…_table_properties`), so the matcher works on (ID, type) pairs.
 3. Match expected addresses to live IDs:
    - exact name match on the `name` attribute when it's a literal
    - tag hints (`groundstate:address`, or common tag conventions)
