@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -163,5 +164,77 @@ func TestExecBackendRecord(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(work, ".terraform", "terraform.tfstate")); err != nil {
 		t.Fatalf("%s did not write a backend record: %v", e.Name, err)
+	}
+}
+
+type cmdLog struct{ lines []string }
+
+func (c *cmdLog) Printf(f string, a ...any) { c.lines = append(c.lines, fmt.Sprintf(f, a...)) }
+
+// Pull and push against a real local backend on both engines, and prove the
+// push command line takes the lock and never forces (ADR-0004 invariant 5).
+func TestInvariant5_ExecStatePushLocksAndNeverForces(t *testing.T) {
+	_, path := engineUnderTest(t)
+	ctx := context.Background()
+	work := copyDir(t, filepath.Join("testdata", "localbackend"))
+	x, err := New(work, path, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	log := &cmdLog{}
+	x.SetLogger(log)
+	if err := x.Init(ctx); err != nil {
+		t.Fatalf("init: %v", err.(*Error).Detail)
+	}
+	if got, err := x.StatePull(ctx); err != nil || len(got) != 0 {
+		t.Fatalf("empty pull = %q, %v", got, err)
+	}
+
+	src := filepath.Join(t.TempDir(), "src.tfstate")
+	res := `[{"mode":"managed","type":"terraform_data","name":"x","provider":"provider[\"terraform.io/builtin/terraform\"]","instances":[]}]`
+	state := `{"version":4,"terraform_version":"1.0.0","serial":3,"lineage":"lin-1","outputs":{},"resources":` + res + `}`
+	if err := os.WriteFile(src, []byte(state), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := x.StatePush(ctx, src); err != nil {
+		t.Fatalf("push: %v", err.(*Error).Detail)
+	}
+	// Note: OpenTofu bumps the serial on push even on the local backend
+	// (3 lands as 4), like azurerm; Terraform's local backend keeps it.
+	baseline, err := x.StatePull(ctx)
+	if err != nil || !strings.Contains(string(baseline), `"lin-1"`) {
+		t.Fatalf("pull after push = %q, %v", baseline, err)
+	}
+
+	// Without -force the engine itself refuses these over a non-empty
+	// target: the second layer behind state.Decide (spec §4.2). Over an
+	// empty target it accepts anything, which is why the target above has a
+	// resource.
+	for name, doc := range map[string]string{
+		"lower serial":                 `{"version":4,"terraform_version":"1.0.0","serial":1,"lineage":"lin-1","outputs":{},"resources":` + res + `}`,
+		"equal serial, different data": `{"version":4,"terraform_version":"1.0.0","serial":3,"lineage":"lin-1","outputs":{},"resources":[]}`,
+		"other lineage":                `{"version":4,"terraform_version":"1.0.0","serial":9,"lineage":"other","outputs":{},"resources":` + res + `}`,
+	} {
+		os.WriteFile(src, []byte(doc), 0o600)
+		if err := x.StatePush(ctx, src); err == nil {
+			t.Fatalf("engine accepted %s without -force", name)
+		}
+	}
+	if got, _ := x.StatePull(ctx); string(got) != string(baseline) {
+		t.Fatalf("target changed by refused pushes:\nbefore %s\nafter  %s", baseline, got)
+	}
+
+	var pushes int
+	for _, l := range log.lines {
+		if !strings.Contains(l, " state push ") {
+			continue
+		}
+		pushes++
+		if !strings.Contains(l, "-lock=true") || strings.Contains(l, "-force") {
+			t.Fatalf("push command line: %s", l)
+		}
+	}
+	if pushes != 4 {
+		t.Fatalf("saw %d push commands in log: %v", pushes, log.lines)
 	}
 }

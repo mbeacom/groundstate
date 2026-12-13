@@ -102,6 +102,8 @@ func TestInvariant5_DecisionTable(t *testing.T) {
 	sameSerialDiff := snap(t, stateJSON(t, "L", 5, "1.13.3", "a", "zzz"))
 	newer := snap(t, stateJSON(t, "L", 9, "1.13.3", "a", "b", "c"))
 	otherLineage := snap(t, stateJSON(t, "OTHER", 1, "1.13.3", "a"))
+	emptyOther := snap(t, stateJSON(t, "FRESH", 1, "1.13.3"))
+	emptyHigher := snap(t, stateJSON(t, "L", 50, "1.13.3"))
 
 	tests := []struct {
 		name       string
@@ -122,6 +124,8 @@ func TestInvariant5_DecisionTable(t *testing.T) {
 		{"lineage differs: refuse", &otherLineage, false, ActionRefuse, false, true},
 		{"lineage differs: --force pushes", &otherLineage, true, ActionPush, true, false},
 		{"identical with --force is still a noop", &same, true, ActionNoop, false, false},
+		{"empty target, other lineage (azurerm first init): push", &emptyOther, false, ActionPush, false, false},
+		{"empty target, same lineage, higher serial: refuse", &emptyHigher, false, ActionRefuse, false, true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -142,14 +146,24 @@ func TestInvariant5_NeverOverwriteHigherSerialWithoutForce(t *testing.T) {
 	for srcSerial := 0; srcSerial < 4; srcSerial++ {
 		for tgtSerial := 0; tgtSerial < 4; tgtSerial++ {
 			for _, lineage := range []string{"L", "OTHER"} {
-				src := snap(t, stateJSON(t, "L", srcSerial, "1.13.3", "a"))
-				tgt := snap(t, stateJSON(t, lineage, tgtSerial, "1.13.3", "b"))
-				d := Decide(Input{Source: src, Target: &tgt, EngineVersion: "1.13.3"})
-				if d.Action == ActionPush && (tgtSerial >= srcSerial || lineage != "L") {
-					t.Fatalf("pushed src serial %d over target serial %d lineage %s: %+v", srcSerial, tgtSerial, lineage, d)
-				}
-				if d.Forced {
-					t.Fatalf("Forced without --force: %+v", d)
+				for _, empty := range []bool{false, true} {
+					src := snap(t, stateJSON(t, "L", srcSerial, "1.13.3", "a"))
+					var tgt Snapshot
+					if empty {
+						tgt = snap(t, stateJSON(t, lineage, tgtSerial, "1.13.3"))
+					} else {
+						tgt = snap(t, stateJSON(t, lineage, tgtSerial, "1.13.3", "b"))
+					}
+					d := Decide(Input{Source: src, Target: &tgt, EngineVersion: "1.13.3"})
+					// The only push over an equal-or-higher serial or a foreign
+					// lineage is the empty, foreign-lineage target (spec §4.2).
+					allowed := lineage == "L" && srcSerial > tgtSerial || empty && lineage != "L"
+					if d.Action == ActionPush && !allowed {
+						t.Fatalf("pushed src %d over target %d lineage %s empty %v: %+v", srcSerial, tgtSerial, lineage, empty, d)
+					}
+					if d.Forced {
+						t.Fatalf("Forced without --force: %+v", d)
+					}
 				}
 			}
 		}
@@ -171,5 +185,24 @@ func TestDecidePrechecksBeatForce(t *testing.T) {
 	olderWriter := snap(t, stateJSON(t, "L", 1, "1.5.7", "a"))
 	if d := Decide(Input{Source: olderWriter, EngineVersion: "1.13.3"}); d.Action != ActionPush {
 		t.Fatalf("state from older engine should push to empty target: %+v", d)
+	}
+}
+
+func TestEmptyMeansNoResourcesAndNoOutputs(t *testing.T) {
+	if !snap(t, stateJSON(t, "L", 1, "1.13.3")).Empty {
+		t.Fatal("no resources, no outputs: want empty")
+	}
+	if snap(t, stateJSON(t, "L", 1, "1.13.3", "a")).Empty {
+		t.Fatal("has a resource: want not empty")
+	}
+	withOutput := []byte(`{"version":4,"serial":1,"lineage":"L","outputs":{"o":{"value":1,"type":"number"}},"resources":[]}`)
+	s := snap(t, withOutput)
+	if s.Empty {
+		t.Fatal("has an output: want not empty")
+	}
+	// A non-empty foreign target is still refused.
+	src := snap(t, stateJSON(t, "L", 1, "1.13.3", "a"))
+	if d := Decide(Input{Source: src, Target: &s, EngineVersion: "1.13.3"}); d.Action != ActionRefuse {
+		t.Fatalf("output-only foreign target: %+v", d)
 	}
 }

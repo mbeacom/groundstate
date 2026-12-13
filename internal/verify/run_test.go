@@ -145,11 +145,10 @@ func TestEvidenceWriteRefusesBadNamesAndOverwrite(t *testing.T) {
 		}
 	}
 	ev := Evidence{Workspace: "w", GeneratedAt: time.Unix(0, 0).UTC()}
-	if _, err := ev.Write(root); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := ev.Write(root); err == nil {
-		t.Fatal("evidence overwritten")
+	first, _ := ev.Write(root)
+	second, err := ev.Write(root)
+	if err != nil || second == first {
+		t.Fatalf("second write: %q %v (first %q)", second, err, first)
 	}
 }
 

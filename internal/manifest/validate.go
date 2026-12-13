@@ -10,9 +10,13 @@ import (
 )
 
 var (
-	guidRE     = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
-	semverRE   = regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+$`) // exact pin; no ranges (ADR-0006)
-	saNameRE   = regexp.MustCompile(`^[a-z0-9]{3,24}$`)
+	guidRE   = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
+	semverRE = regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+$`) // exact pin; no ranges (ADR-0006)
+	saNameRE = regexp.MustCompile(`^[a-z0-9]{3,24}$`)
+	// wsNameRE matches HCP workspace names (letters, digits, -, _; max 90).
+	// Names become directory names (evidence/, .groundstate/work/), so no
+	// dots or separators: nothing can resolve outside those directories.
+	wsNameRE   = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,89}$`)
 	contNameRE = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9]|-[a-z0-9]){2,62}$`)
 )
 
@@ -136,6 +140,8 @@ func (m *Manifest) Validate() error {
 		}
 		if w.Name == "" {
 			add("%s: name is required", at)
+		} else if !wsNameRE.MatchString(w.Name) {
+			add("%s: name must be letters, digits, - or _ (max 90), starting with a letter or digit", at)
 		} else if seen[w.Name] {
 			add("%s: duplicate name", at)
 		}

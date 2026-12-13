@@ -30,6 +30,8 @@ const (
 	StageInit Stage = "init"
 	StagePlan Stage = "plan"
 	StageShow Stage = "show"
+	StagePull Stage = "state pull"
+	StagePush Stage = "state push"
 )
 
 // Error is a failed engine step. Error() is safe to persist; Detail is not.
@@ -109,6 +111,10 @@ type Exec struct {
 	dir string
 }
 
+// SetLogger routes terraform-exec's command log (the command line, never
+// its output) to l. Used by tests to prove which flags were passed.
+func (x *Exec) SetLogger(l interface{ Printf(string, ...any) }) { x.tf.SetLogger(l) }
+
 // New builds a Runner for dir. engineOutput receives the engine's stdout and
 // stderr; pass io.Discard unless the operator asked to see it.
 func New(dir, execPath string, engineOutput io.Writer) (*Exec, error) {
@@ -153,3 +159,23 @@ func (x *Exec) ShowPlan(ctx context.Context, planFile string) (*tfjson.Plan, err
 
 // Backend reads the backend binding recorded by Init.
 func (x *Exec) Backend() (Backend, error) { return ReadBackend(x.dir) }
+
+// StatePull returns the current state from the configured backend. An empty
+// result means the key holds no state.
+func (x *Exec) StatePull(ctx context.Context) ([]byte, error) {
+	out, err := x.tf.StatePull(ctx)
+	if err != nil {
+		return nil, &Error{Stage: StagePull, Detail: err}
+	}
+	return []byte(out), nil
+}
+
+// StatePush pushes the state file at path. It always takes the backend lock
+// (terraform-exec defaults to -lock=false) and never passes -force, so the
+// engine's own lineage and serial checks stay on (ADR-0004 invariant 5).
+func (x *Exec) StatePush(ctx context.Context, path string) error {
+	if err := x.tf.StatePush(ctx, path, tfexec.Lock(true), tfexec.LockTimeout("5m"), tfexec.Force(false)); err != nil {
+		return &Error{Stage: StagePush, Detail: err}
+	}
+	return nil
+}

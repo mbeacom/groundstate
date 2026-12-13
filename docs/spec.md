@@ -104,6 +104,7 @@ The manifest schema is versioned. Generate a JSON Schema from Go types for edito
 | `defer` | `discovered` → `planned` (terminal until the strategy changes) |
 
 - Any phase can go to `failed` (a gate tripped or a command errored) or `blocked` (needs a human, for example an ambiguous match or a `move` refusal). Both require a non-empty `status.reason`.
+- Workspace names follow HCP's rules: letters, digits, `-` and `_`, at most 90 characters, starting with a letter or digit. Names become directory names under `evidence/` and `.groundstate/work/`.
 - Re-running the command that failed retries from `status.lastGoodPhase`: it may re-enter that phase or the one after it, never skip ahead. Only a strategy change resets `phase` to `planned`.
 - In M1, `target` runs in check-only mode: it confirms the container exists and the identity can read it, then records `targeted`. Provisioning (`target --apply`) comes in M2.
 
@@ -221,7 +222,7 @@ In §4.1 and §4.2, `terraform` means the workspace's resolved engine binary (`t
 **Evidence.** Evidence files live under `evidence/`, which is gitignored (`.gitignore`, `SECURITY.md`); only their paths go in the manifest.
 - For the durable copy a risk reviewer needs, `report` (M4) uploads the redacted pack to an `evidence` container in the platform's own storage account.
 - That container has a time-based immutability (WORM) policy, so evidence can't be altered after the fact. It's a plain Azure primitive, per ADR-0005.
-- CI artifacts are a convenience copy only; their retention is too short for audit. Each run writes `evidence/<workspace>/<UTC timestamp>.json` containing:
+- CI artifacts are a convenience copy only; their retention is too short for audit. Each run writes `evidence/<workspace>/<UTC timestamp, ms>-<verify|move>[-N].json`. `-N` is added if two runs collide, so nothing is overwritten. The verify file contains:
 - engine name and version, and the groundstate version
 - the SHA-256 of `.terraform.lock.hcl` (the provider pins and hashes)
 - commit SHA, and `treeDirty` when the checkout had uncommitted changes (so the plan may not match the SHA)
@@ -246,6 +247,7 @@ Evidence files are created with mode `0600` and never overwritten. Before runnin
 | T exists? | Lineage | Serial | Content | Action |
 | --- | --- | --- | --- | --- |
 | no | — | — | — | push |
+| yes, **empty** (no resources, no outputs) | differs | any | — | push. A same-lineage empty target uses the rows below |
 | yes | equal | any | **payload** identical | no-op; phase `moved` (idempotent re-run). Checked before any serial comparison |
 | yes | equal | S > T | payload differs | push |
 | yes | equal | S = T | differs | refuse → `blocked`; `--force` does **not** override this |
@@ -254,9 +256,11 @@ Evidence files are created with mode `0600` and never overwritten. Before runnin
 
 **Payload** means the state JSON minus `serial` (and minus `terraform_version`), normalized and hashed with SHA-256.
 
-The idempotency row has to ignore serial. On azurerm, the first push into an empty key **increments the serial**: a source at serial 1 landed as serial 2, while the local backend kept 1. A naive re-run would then hit the `S < T` row and be refused. Terraform's own `state push` enforces the refusal rows (lower serial, equal serial with different content, differing lineage); all three were sandbox-checked on azurerm with Terraform 1.13.3.
+**Empty targets.** On azurerm, the first `init` against a missing key **creates** an empty state (serial 1, a fresh lineage), so "T exists? no" practically never happens. An empty state with a foreign lineage holds nothing to lose, so it's treated like a missing one. Terraform's own `state push` makes the same exception. A same-lineage empty target is part of the workspace's own history, so it gets the normal serial rows. Sandbox-checked on azurerm with Terraform 1.13.3 on 2026-12-13; before this row existed, `move` blocked on the foreign lineage.
 
-`--force`:
+The idempotency row has to ignore serial. On azurerm, the first push into an empty key **increments the serial**: a source at serial 1 landed as serial 2, while the local backend kept 1. A naive re-run would then hit the `S < T` row and be refused. OpenTofu 1.13.11 bumps the serial on push even on the local backend (CI, 2026-12-13); payload idempotency covers both. Terraform's own `state push` enforces the refusal rows (lower serial, equal serial with different content, differing lineage) over a **non-empty** target, on azurerm and the local backend alike (re-checked 2026-12-13; CI asserts it on both engines with the local backend). Over an **empty** target it accepts any push. groundstate's table is the primary guard and the engine's check is the second layer. `state push` always runs with `-lock=true` (terraform-exec defaults to `-lock=false`) and never with `-force`.
+
+`--force` (**not implemented in M1**: until restore-point recording exists, every forceable refusal ends `blocked`):
 - applies to one workspace at a time and can't be combined with a multi-workspace filter
 - requires blob versioning to be enabled on the account (§2 of the playbook); if it isn't, `move` refuses
 - records the current target blob's **version ID** before pushing, as the restore point. It never copies raw state into `evidence/` (invariant 4).
