@@ -393,12 +393,24 @@ The matcher is the core IP. It needs a strong fixture-based test corpus.
 | Milestone | Contents | Exit criteria |
 | --- | --- | --- |
 | M0 | Playbook published; repo scaffold; ADRs 0001–0005 | Playbook validated in a sandbox |
-| M1 (spike, ~2 weeks) | `discover` (offline + HCP), manifest, `rewrite`, `move`, `verify` | One sample workspace reaches `verified` |
+| M1 (spike, ~2 weeks) | `discover` (offline + HCP), manifest, `rewrite`, `move`, `verify` | One sample workspace reaches `verified` (met 2026-12-13, offline discover; see below) |
 | M2 | `target` (backend + federated identity + GH Actions) | Pipeline-run plan exit 0 |
 | M3 | `reconstruct` v1 + matcher corpus | ≥80% auto-match on the sample estate, zero false matches |
 | M4 | `report` evidence pack; ADO pipelines | Reviewed by one design partner's risk function |
 
 **Go/no-go after M1:** 2–3 design partners committed.
+
+**M1 exit run (2026-12-13, Terraform 1.13.3, Azure sandbox, deleted afterwards).** The workload was a real `azurerm_resource_group` plus `terraform_data`, applied on a local backend to stand in for an HCP backup (serial 3). The repo carried a `cloud {}` binding, an origin remote, and a second HCP-bound directory with no backup.
+- `discover` proposed `move` from the backup for the first workspace and `reconstruct` for the second.
+- `move` reported moved, then moved again as an idempotent re-run ("target already holds this state").
+- `rewrite` replaced the binding in place.
+- `verify run` reached **`verified`** (clean). This meets the M1 exit criterion except HCP-mode `discover`, which waits for HCP to be reachable.
+- A tag added to the resource group in Azure after the backup made `verify` fail with exit 2, naming `azurerm_resource_group.app`. This is the stale-backup safety net.
+
+Gaps found:
+- Nothing advances `discovered` → `targeted` or creates the container; both were done by hand (`plan`/`target`, M2).
+- A comment above the replaced block ("State lives in HCP Terraform.") was kept and is now false.
+- `discover` named the container after the workspace (`payments-prod`); the spec example uses a shared container with per-workspace keys (open decision).
 
 ## 9. Open questions
 
