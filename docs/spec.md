@@ -310,10 +310,12 @@ After a push, `move` re-pulls the state and checks the following before recordin
 
 ### 4.4 `discover` rules (offline, M1)
 
-`discover --repo <checkout>[=<url>] ... [--backups <dir>] [--dry-run]` adds workspaces to an **existing** manifest. It never contacts HCP, so it works while HCP is down. The operator writes metadata, engine, source and target first. HCP-mode discover (go-tfe: variable metadata, varsets, VCS links, run triggers) comes later.
+`discover --repo <checkout>[=<url>] ... [--backups <dir>] [--dry-run]` adds workspaces to an **existing** manifest. It has no `--workspace` filter: it finds workspaces rather than acting on named ones. It never contacts HCP, so it works while HCP is down. The operator writes metadata, engine, source and target first. HCP-mode discover (go-tfe: variable metadata, varsets, VCS links, run triggers) comes later.
 
-**Repos.** Each `--repo` checkout is walked, skipping `.git`, `.terraform`, `node_modules`, `.groundstate` and symlinked directories. A directory whose `*.tf` files hold one `cloud {}` or `backend "remote"` with a literal `workspaces.name` becomes a candidate: `repo` is the origin remote (or the `=<url>` given), normalized to `host/path` with credentials removed. `path` is relative to the checkout. These are skipped, with a reason:
+**Repos.** Each `--repo` checkout is walked, skipping `.git`, `.terraform`, `node_modules`, `.groundstate` and symlinked directories. A directory whose `*.tf` files hold one `cloud {}` or `backend "remote"` with a literal `workspaces.name` becomes a candidate: `repo` is the origin remote (or the `=<url>` given), normalized to `host/path` with credentials removed. `path` is relative to the checkout; `""` is the checkout root. Without `=<url>`, the checkout must be the root of its git work tree, so a parent repo's origin can't be paired with paths relative to a subdirectory. These are skipped, with a reason:
 - `prefix`/`tags`/no-name bindings, several bindings, unparseable files (the same cases `rewrite` blocks, §4.3)
+- directories with `*.tf.json`, `*.tofu` or symlinked `*.tf` files, which discover doesn't read
+- a derived container/key already used by another workspace (container names fold case and `_`, so `a_b` and `A-B` collide)
 - non-HCP backends
 - an HCP workspace bound by more than one directory
 - a workspace name that is not a valid manifest name
@@ -328,7 +330,7 @@ After a push, `move` re-pulls the state and checks the following before recordin
 | one lineage; highest serial unique | `move` from that file (`backup://` inside the manifest dir, else `file://`) |
 | lineages disagree | `defer`: a human picks one |
 | highest serial appears twice with different content | `defer` |
-| only encrypted (OpenTofu state encryption) or unusable files | `defer`: decrypt with `TF_ENCRYPTION`, or reconstruct |
+| only encrypted (OpenTofu state encryption) or unusable files | `defer`: decrypt outside groundstate, or reconstruct |
 
 Warnings, which don't change the proposal:
 - the backup's writer version is newer than the pinned engine (`move` would block)
@@ -338,7 +340,9 @@ Warnings, which don't change the proposal:
 
 Backups no scanned directory binds are listed as **orphans**: VCS-driven workspaces with no `cloud` block, or repos not scanned.
 
-**Writes.** New workspaces are appended at phase `discovered` with container from the workspace name, and key `terraform.tfstate`. Workspaces already in the manifest are not changed, so re-running is safe. The whole manifest must validate before it is saved. Each added workspace gets `-discover.json` evidence: the candidate, the chosen backup and every backup considered, as metadata only. `--dry-run` prints the proposal and writes nothing.
+groundstate reads only the lineage and serial of an encrypted file and never decrypts state. `move` blocks on an encrypted source; decryption support waits on ADR-0006 item 3.
+
+**Writes.** New workspaces are appended at phase `discovered` with container from the workspace name, and key `terraform.tfstate`. Workspaces already in the manifest are not changed, so re-running is safe. The whole manifest must validate before it is saved; validation now also rejects two non-`defer` workspaces on the same container/key. Each added workspace gets `-discover.json` evidence: the candidate, the chosen backup and every backup considered, as metadata only. `--dry-run` prints the proposal and writes nothing; `-o json` includes each candidate's full workspace entry.
 
 **Stale backups.** A backup is a point-in-time copy. After a move, `verify` catches drift made since the backup; that is the intended safety net, not a reason to trust the backup.
 

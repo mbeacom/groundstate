@@ -84,6 +84,12 @@ func runDiscover(ctx context.Context, cmd *cobra.Command, g *globals, o *discove
 			return toolErr("--repo %s is not a directory", path)
 		}
 		if !hasURL {
+			// The origin must belong to this checkout, not a parent repo,
+			// or every path would be relative to the wrong root.
+			top := gitOutput(ctx, path, "rev-parse", "--show-toplevel")
+			if top == "" || !sameDir(top, path) {
+				return toolErr("--repo %s is not the root of a git work tree; pass the root, or %s=<repo url>", path, path)
+			}
 			rawURL = gitOutput(ctx, path, "remote", "get-url", "origin")
 			if rawURL == "" {
 				return toolErr("--repo %s has no origin remote; pass %s=<repo url>", path, path)
@@ -110,7 +116,7 @@ func runDiscover(ctx context.Context, cmd *cobra.Command, g *globals, o *discove
 		backups, skipped = b, append(skipped, sk...)
 	}
 
-	r := discover.Build(configs, backups, root, m.Engine.Version)
+	r := discover.Build(configs, backups, root, m.Engine.Version, m.Workspaces)
 	r.Skipped = append(skipped, r.Skipped...)
 
 	var added, existing []string
@@ -181,6 +187,12 @@ func runDiscover(ctx context.Context, cmd *cobra.Command, g *globals, o *discove
 	}
 	fmt.Fprintf(out, "%d %s, %d already present, %d skipped, %d orphan backups\n", len(added), verb, len(existing), len(r.Skipped), len(r.Orphans))
 	return nil
+}
+
+func sameDir(a, b string) bool {
+	ra, err1 := filepath.EvalSymlinks(a)
+	rb, err2 := filepath.EvalSymlinks(b)
+	return err1 == nil && err2 == nil && ra == rb
 }
 
 func contains(xs []string, x string) bool {

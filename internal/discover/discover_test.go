@@ -66,7 +66,7 @@ func TestBuild(t *testing.T) {
 	write(t, filepath.Join(bk, "move-me.2026-12-01.tfstate"), stateDoc("L1", 3, "1.13.3", "a"))
 	write(t, filepath.Join(bk, "move-me.2026-12-10.tfstate"), stateDoc("L1", 7, "1.13.3", "a", "b"))
 	write(t, filepath.Join(bk, "split.a.tfstate"), stateDoc("L2", 1, "1.13.3", "a"))
-	write(t, filepath.Join(bk, "split.b.tfstate"), stateDoc("L3", 1, "1.13.3", "a"))
+	write(t, filepath.Join(bk, "split.b.tfstate"), stateDoc("L3", 5, "1.13.3", "a"))
 	write(t, filepath.Join(bk, "tie.a.tfstate"), stateDoc("L4", 2, "1.13.3", "a"))
 	write(t, filepath.Join(bk, "tie.b.tfstate"), stateDoc("L4", 2, "1.13.3", "z"))
 	write(t, filepath.Join(bk, "locked.tfstate"), string(enc))
@@ -88,7 +88,7 @@ func TestBuild(t *testing.T) {
 	for _, ws := range []string{"move-me", "split", "tie", "locked", "junk", "newer", "copy-a", "copy-b", "no-backup"} {
 		configs = append(configs, Config{Repo: "github.com/contoso/r", Path: "infra/" + ws, Binding: binding(ws)})
 	}
-	r := Build(configs, backups, root, "1.13.3")
+	r := Build(configs, backups, root, "1.13.3", nil)
 	byName := map[string]Candidate{}
 	for _, c := range r.Candidates {
 		byName[c.Name] = c
@@ -100,7 +100,7 @@ func TestBuild(t *testing.T) {
 		"move-me":   {manifest.StrategyMove, "highest serial (7)"},
 		"split":     {manifest.StrategyDefer, "disagree on lineage"},
 		"tie":       {manifest.StrategyDefer, "serial 2 with different content"},
-		"locked":    {manifest.StrategyDefer, "TF_ENCRYPTION"},
+		"locked":    {manifest.StrategyDefer, "decrypt it outside groundstate"},
 		"junk":      {manifest.StrategyDefer, "not a usable state file"},
 		"newer":     {manifest.StrategyMove, "newer than the pinned engine"},
 		"copy-a":    {manifest.StrategyMove, "shared with copy-a, copy-b"},
@@ -137,7 +137,7 @@ func TestBuildFileSourceOutsideManifestDir(t *testing.T) {
 	elsewhere := t.TempDir()
 	write(t, filepath.Join(elsewhere, "ws.tfstate"), stateDoc("L", 1, "1.13.3", "a"))
 	backups, _, _ := ScanBackups(elsewhere)
-	r := Build([]Config{{Repo: "github.com/c/r", Path: "x", Binding: binding("ws")}}, backups, t.TempDir(), "1.13.3")
+	r := Build([]Config{{Repo: "github.com/c/r", Path: "x", Binding: binding("ws")}}, backups, t.TempDir(), "1.13.3", nil)
 	if got := r.Candidates[0].Workspace.StateSource; !strings.HasPrefix(got, "file:///") {
 		t.Fatalf("stateSource = %q", got)
 	}
@@ -150,7 +150,7 @@ func TestInvariant4_ReportHasNoStateValues(t *testing.T) {
 	doc := `{"version":4,"terraform_version":"1.13.3","serial":1,"lineage":"L","outputs":{"pw":{"value":"` + marker + `","type":"string","sensitive":true}},"resources":[{"mode":"managed","type":"terraform_data","name":"a","instances":[{"attributes":{"input":"` + marker + `"}}]}]}`
 	write(t, filepath.Join(root, "ws.tfstate"), doc)
 	backups, _, _ := ScanBackups(root)
-	r := Build([]Config{{Repo: "github.com/c/r", Path: "x", Binding: binding("ws")}}, backups, root, "1.13.3")
+	r := Build([]Config{{Repo: "github.com/c/r", Path: "x", Binding: binding("ws")}}, backups, root, "1.13.3", nil)
 	b, _ := json.Marshal(r)
 	if strings.Contains(string(b), marker) {
 		t.Fatalf("report leaks state values: %s", b)
@@ -161,7 +161,7 @@ func TestDuplicateBindingSkipsBoth(t *testing.T) {
 	r := Build([]Config{
 		{Repo: "github.com/c/r", Path: "a", Binding: binding("ws")},
 		{Repo: "github.com/c/r", Path: "b", Binding: binding("ws")},
-	}, nil, t.TempDir(), "1.13.3")
+	}, nil, t.TempDir(), "1.13.3", nil)
 	if len(r.Candidates) != 0 || len(r.Skipped) != 2 {
 		t.Fatalf("%+v", r)
 	}
@@ -219,4 +219,39 @@ func validBase(t *testing.T) *manifest.Manifest {
 
 func binding(ws string) rewrite.Binding {
 	return rewrite.Binding{Kind: "cloud", Organization: "contoso", Workspace: ws}
+}
+
+func TestScanRepoRootAndUnreadableConfig(t *testing.T) {
+	co := t.TempDir()
+	write(t, filepath.Join(co, "main.tf"), cloud("root-ws"))
+	write(t, filepath.Join(co, "j", "main.tf.json"), `{"terraform":{"cloud":{}}}`)
+	write(t, filepath.Join(co, "o", "main.tf"), cloud("o-ws"))
+	write(t, filepath.Join(co, "o", "override.tofu"), "terraform {}\n")
+	configs, skipped, err := ScanRepo(co, "github.com/c/r")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(configs) != 1 || configs[0].Path != "" || configs[0].Binding.Workspace != "root-ws" {
+		t.Fatalf("configs = %+v", configs)
+	}
+	if len(skipped) != 2 {
+		t.Fatalf("skipped = %+v", skipped)
+	}
+}
+
+func TestBuildSkipsBlobCollisions(t *testing.T) {
+	existing := []manifest.Workspace{{Name: "other", Strategy: manifest.StrategyMove, Container: "a-b", Key: DefaultKey}}
+	r := Build([]Config{
+		{Repo: "github.com/c/r", Path: "x", Binding: binding("a_b")},   // collides with existing
+		{Repo: "github.com/c/r", Path: "y", Binding: binding("c-d")},   // collides with C-D, which sorts first
+		{Repo: "github.com/c/r", Path: "z", Binding: binding("C-D")},   // names are processed in byte order: wins
+		{Repo: "github.com/c/r", Path: "w", Binding: binding("other")}, // same name: not a collision
+	}, nil, t.TempDir(), "1.13.3", existing)
+	var names []string
+	for _, c := range r.Candidates {
+		names = append(names, c.Name)
+	}
+	if strings.Join(names, ",") != "C-D,other" || len(r.Skipped) != 2 {
+		t.Fatalf("candidates %v skipped %+v", names, r.Skipped)
+	}
 }

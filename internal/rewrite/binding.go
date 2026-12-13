@@ -36,7 +36,14 @@ func FindBinding(dir string) (Binding, error) {
 	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
 	var found []Binding
 	for _, e := range entries {
-		if !e.Type().IsRegular() || !strings.HasSuffix(e.Name(), ".tf") {
+		n := e.Name()
+		if strings.HasSuffix(n, ".tf.json") || strings.HasSuffix(n, ".tofu") || strings.HasSuffix(n, ".tofu.json") {
+			return Binding{Problem: n + ": JSON and .tofu configuration are not read; check this directory by hand"}, nil
+		}
+		if strings.HasSuffix(n, ".tf") && !e.Type().IsRegular() {
+			return Binding{Problem: n + " is not a regular file (symlink?); check this directory by hand"}, nil
+		}
+		if !strings.HasSuffix(n, ".tf") {
 			continue
 		}
 		src, err := os.ReadFile(filepath.Join(dir, e.Name()))

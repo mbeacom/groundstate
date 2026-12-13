@@ -132,6 +132,7 @@ func (m *Manifest) Validate() error {
 	}
 
 	seen := map[string]bool{}
+	blobs := map[string]string{}
 	for i := range m.Workspaces {
 		w := &m.Workspaces[i]
 		at := fmt.Sprintf("workspaces[%d]", i)
@@ -169,6 +170,12 @@ func (m *Manifest) Validate() error {
 			}
 			if w.Key == "" {
 				add("%s: key is required", at)
+			}
+			blob := w.Container + "/" + w.Key
+			if other, dup := blobs[blob]; dup {
+				add("%s: container/key %s is already used by workspace %q", at, blob, other)
+			} else {
+				blobs[blob] = w.Name
 			}
 		}
 		if w.Engine != nil {

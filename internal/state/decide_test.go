@@ -223,7 +223,7 @@ func TestInspectDetectsOpenTofuEncryption(t *testing.T) {
 	}
 	f := &fakeBackend{}
 	r := move(t, f, raw)
-	if r.Outcome != OutcomeBlocked || f.pushes != 0 || !strings.Contains(r.Reason, "TF_ENCRYPTION") {
+	if r.Outcome != OutcomeBlocked || f.pushes != 0 || !strings.Contains(r.Reason, "decrypt it outside groundstate") {
 		t.Fatalf("move: %+v", r)
 	}
 }

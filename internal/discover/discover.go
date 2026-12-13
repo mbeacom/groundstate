@@ -54,7 +54,7 @@ type Skipped struct {
 
 // Candidate is a workspace discover proposes to add.
 type Candidate struct {
-	Workspace manifest.Workspace `json:"-"`
+	Workspace manifest.Workspace `json:"workspace"`
 	Name      string             `json:"name"`
 	Strategy  manifest.Strategy  `json:"strategy"`
 	Backup    *Backup            `json:"backup,omitempty"`
@@ -167,9 +167,17 @@ func ScanBackups(dir string) (map[string][]Backup, []Skipped, error) {
 
 // Build joins configs and backups into candidates. manifestDir decides
 // between backup:// (inside it) and file:// sources; engineVersion is the
-// manifest's pinned engine, for the writer-version warning.
-func Build(configs []Config, backups map[string][]Backup, manifestDir, engineVersion string) Report {
+// manifest's pinned engine, for the writer-version warning. existing are
+// the manifest's workspaces: a candidate whose derived container/key is
+// already used by another workspace (or an earlier candidate) is skipped.
+func Build(configs []Config, backups map[string][]Backup, manifestDir, engineVersion string, existing []manifest.Workspace) Report {
 	var r Report
+	blobs := map[string]string{}
+	for _, w := range existing {
+		if w.Strategy != manifest.StrategyDefer {
+			blobs[w.Container+"/"+w.Key] = w.Name
+		}
+	}
 	byName := map[string][]Config{}
 	for _, c := range configs {
 		byName[c.Binding.Workspace] = append(byName[c.Binding.Workspace], c)
@@ -206,6 +214,12 @@ func Build(configs []Config, backups map[string][]Backup, manifestDir, engineVer
 		}
 		if strategy == manifest.StrategyDefer {
 			w.Container, w.Key = "", ""
+		} else if other, dup := blobs[w.Container+"/"+w.Key]; dup && other != name {
+			r.Skipped = append(r.Skipped, Skipped{c.Repo + "//" + c.Path,
+				fmt.Sprintf("derived container/key %s/%s is already used by workspace %q; add this workspace by hand", w.Container, w.Key, other)})
+			continue
+		} else {
+			blobs[w.Container+"/"+w.Key] = name
 		}
 		cand.Workspace = w
 		r.Candidates = append(r.Candidates, cand)
@@ -243,7 +257,7 @@ func choose(bs []Backup, engineVersion string) (*Backup, manifest.Strategy, []st
 	for _, b := range bs {
 		switch b.Problem {
 		case "encrypted":
-			warns = append(warns, filepath.Base(b.File)+" is OpenTofu-encrypted; supply TF_ENCRYPTION to use it")
+			warns = append(warns, filepath.Base(b.File)+" is OpenTofu-encrypted; groundstate cannot read it, decrypt it outside groundstate")
 		case "unusable":
 			warns = append(warns, filepath.Base(b.File)+" is not a usable state file")
 		default:
@@ -251,7 +265,7 @@ func choose(bs []Backup, engineVersion string) (*Backup, manifest.Strategy, []st
 		}
 	}
 	if len(usable) == 0 {
-		return nil, manifest.StrategyDefer, append(warns, "no usable backup; decide between decrypting a backup and reconstructing")
+		return nil, manifest.StrategyDefer, append(warns, "no usable backup; decrypt or repair one outside groundstate, or reconstruct")
 	}
 	lineages := map[string]bool{}
 	for _, b := range usable {

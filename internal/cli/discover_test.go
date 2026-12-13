@@ -141,3 +141,34 @@ func TestInvariant4_DiscoverDoesNotLeakBackupValues(t *testing.T) {
 		}
 	}
 }
+
+func TestDiscoverRefusesSubdirOfRepo(t *testing.T) {
+	mpath, co := setupDiscover(t, "https://github.com/contoso/payments.git")
+	sub := filepath.Join(co, "svc")
+	if code, _, errs := run(t, "discover", "--manifest", mpath, "--repo", sub); code != 1 || !strings.Contains(errs, "not the root") {
+		t.Fatalf("exit %d %s", code, errs)
+	}
+	if code, _, errs := run(t, "discover", "--manifest", mpath, "--repo", sub+"=https://github.com/contoso/payments"); code != 0 {
+		t.Fatalf("explicit url: exit %d %s", code, errs)
+	}
+}
+
+func TestDiscoverDryRunJSONShowsWorkspace(t *testing.T) {
+	mpath, co := setupDiscover(t, "https://github.com/contoso/payments.git")
+	code, out, _ := run(t, "-o", "json", "discover", "--dry-run", "--manifest", mpath, "--repo", co)
+	var rep struct {
+		Candidates []struct {
+			Name      string
+			Workspace struct{ Repo, Path, Container, Key string }
+		}
+	}
+	if code != 0 || json.Unmarshal([]byte(out), &rep) != nil {
+		t.Fatalf("exit %d\n%s", code, out)
+	}
+	for _, c := range rep.Candidates {
+		if c.Name == "api-prod" && c.Workspace.Path == "svc/api" && c.Workspace.Repo == "github.com/contoso/payments" && c.Workspace.Container == "api-prod" {
+			return
+		}
+	}
+	t.Fatalf("api-prod workspace missing from JSON:\n%s", out)
+}
