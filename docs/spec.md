@@ -104,6 +104,7 @@ The manifest schema is versioned. Generate a JSON Schema from Go types for edito
 | `defer` | `discovered` → `planned` (terminal until the strategy changes) |
 
 - Any phase can go to `failed` (a gate tripped or a command errored) or `blocked` (needs a human, for example an ambiguous match or a `move` refusal). Both require a non-empty `status.reason`.
+- Workspace names follow HCP's rules: letters, digits, `-` and `_`, at most 90 characters, starting with a letter or digit. Names become directory names under `evidence/` and `.groundstate/work/`.
 - Re-running the command that failed retries from `status.lastGoodPhase`: it may re-enter that phase or the one after it, never skip ahead. Only a strategy change resets `phase` to `planned`.
 - In M1, `target` runs in check-only mode: it confirms the container exists and the identity can read it, then records `targeted`. Provisioning (`target --apply`) comes in M2.
 
@@ -246,7 +247,7 @@ Evidence files are created with mode `0600` and never overwritten. Before runnin
 | T exists? | Lineage | Serial | Content | Action |
 | --- | --- | --- | --- | --- |
 | no | — | — | — | push |
-| yes, **empty** (no resources, no outputs) | any | any | — | push, unless the source is identical (then no-op) |
+| yes, **empty** (no resources, no outputs) | differs | any | — | push. A same-lineage empty target uses the rows below |
 | yes | equal | any | **payload** identical | no-op; phase `moved` (idempotent re-run). Checked before any serial comparison |
 | yes | equal | S > T | payload differs | push |
 | yes | equal | S = T | differs | refuse → `blocked`; `--force` does **not** override this |
@@ -255,9 +256,9 @@ Evidence files are created with mode `0600` and never overwritten. Before runnin
 
 **Payload** means the state JSON minus `serial` (and minus `terraform_version`), normalized and hashed with SHA-256.
 
-**Empty targets.** On azurerm, the first `init` against a missing key **creates** an empty state (serial 1, a fresh lineage), so "T exists? no" practically never happens. An empty state holds nothing to lose, so it's treated like a missing one. This is the same test Terraform's own `state push` uses. Sandbox-checked on azurerm with Terraform 1.13.3 on 2026-12-13; before this row existed, `move` blocked on the foreign lineage.
+**Empty targets.** On azurerm, the first `init` against a missing key **creates** an empty state (serial 1, a fresh lineage), so "T exists? no" practically never happens. An empty state with a foreign lineage holds nothing to lose, so it's treated like a missing one. Terraform's own `state push` makes the same exception. A same-lineage empty target is part of the workspace's own history, so it gets the normal serial rows. Sandbox-checked on azurerm with Terraform 1.13.3 on 2026-12-13; before this row existed, `move` blocked on the foreign lineage.
 
-The idempotency row has to ignore serial. On azurerm, the first push into an empty key **increments the serial**: a source at serial 1 landed as serial 2, while the local backend kept 1. A naive re-run would then hit the `S < T` row and be refused. Terraform's own `state push` enforces the refusal rows (lower serial, equal serial with different content, differing lineage) **on azurerm** (re-checked 2026-12-13). On the **local** backend, Terraform 1.13.3 enforces none of them: it accepted a lower serial and rolled state back. So groundstate's table is the guard, and the engine's check is only a second layer on azurerm. `state push` always runs with `-lock=true` (terraform-exec defaults to `-lock=false`) and never with `-force`.
+The idempotency row has to ignore serial. On azurerm, the first push into an empty key **increments the serial**: a source at serial 1 landed as serial 2, while the local backend kept 1. A naive re-run would then hit the `S < T` row and be refused. Terraform's own `state push` enforces the refusal rows (lower serial, equal serial with different content, differing lineage) over a **non-empty** target, on azurerm and the local backend alike (re-checked 2026-12-13; CI asserts it on both engines with the local backend). Over an **empty** target it accepts any push. groundstate's table is the primary guard and the engine's check is the second layer. `state push` always runs with `-lock=true` (terraform-exec defaults to `-lock=false`) and never with `-force`.
 
 `--force` (**not implemented in M1**: until restore-point recording exists, every forceable refusal ends `blocked`):
 - applies to one workspace at a time and can't be combined with a multi-workspace filter

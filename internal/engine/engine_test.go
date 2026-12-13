@@ -191,7 +191,8 @@ func TestInvariant5_ExecStatePushLocksAndNeverForces(t *testing.T) {
 	}
 
 	src := filepath.Join(t.TempDir(), "src.tfstate")
-	state := `{"version":4,"terraform_version":"1.0.0","serial":3,"lineage":"lin-1","outputs":{},"resources":[]}`
+	res := `[{"mode":"managed","type":"terraform_data","name":"x","provider":"provider[\"terraform.io/builtin/terraform\"]","instances":[]}]`
+	state := `{"version":4,"terraform_version":"1.0.0","serial":3,"lineage":"lin-1","outputs":{},"resources":` + res + `}`
 	if err := os.WriteFile(src, []byte(state), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -203,13 +204,23 @@ func TestInvariant5_ExecStatePushLocksAndNeverForces(t *testing.T) {
 		t.Fatalf("pull after push = %q, %v", got, err)
 	}
 
-	// Record, don't assert, whether the engine itself refuses a lower serial.
-	// Terraform 1.13.3 on the local backend accepts it and rolls the state
-	// back, so groundstate's own decision table (state.Decide) is the only
-	// guard that can be relied on. See spec §4.2.
-	lower := `{"version":4,"terraform_version":"1.0.0","serial":1,"lineage":"lin-1","outputs":{},"resources":[]}`
-	os.WriteFile(src, []byte(lower), 0o600)
-	t.Logf("engine refuses lower serial on local backend: %v", x.StatePush(ctx, src) != nil)
+	// Without -force the engine itself refuses these over a non-empty
+	// target: the second layer behind state.Decide (spec §4.2). Over an
+	// empty target it accepts anything, which is why the target above has a
+	// resource.
+	for name, doc := range map[string]string{
+		"lower serial":                 `{"version":4,"terraform_version":"1.0.0","serial":1,"lineage":"lin-1","outputs":{},"resources":` + res + `}`,
+		"equal serial, different data": `{"version":4,"terraform_version":"1.0.0","serial":3,"lineage":"lin-1","outputs":{},"resources":[]}`,
+		"other lineage":                `{"version":4,"terraform_version":"1.0.0","serial":9,"lineage":"other","outputs":{},"resources":` + res + `}`,
+	} {
+		os.WriteFile(src, []byte(doc), 0o600)
+		if err := x.StatePush(ctx, src); err == nil {
+			t.Fatalf("engine accepted %s without -force", name)
+		}
+	}
+	if got, _ := x.StatePull(ctx); !strings.Contains(string(got), `"serial": 3`) {
+		t.Fatalf("target changed by refused pushes:\n%s", got)
+	}
 
 	var pushes int
 	for _, l := range log.lines {
@@ -221,7 +232,7 @@ func TestInvariant5_ExecStatePushLocksAndNeverForces(t *testing.T) {
 			t.Fatalf("push command line: %s", l)
 		}
 	}
-	if pushes != 2 {
+	if pushes != 4 {
 		t.Fatalf("saw %d push commands in log: %v", pushes, log.lines)
 	}
 }

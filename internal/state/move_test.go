@@ -13,8 +13,8 @@ import (
 
 var want = engine.Backend{Type: "azurerm", StorageAccount: "sa", Container: "c", Key: "k"}
 
-// fakeBackend is an in-memory target that behaves like the local backend:
-// it accepts any push (the engine's own checks are not relied on).
+// fakeBackend is an in-memory target that accepts any push, so these tests
+// prove Move's own guard without the engine's second layer.
 type fakeBackend struct {
 	bound    engine.Backend
 	stored   []byte

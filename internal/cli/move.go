@@ -197,6 +197,10 @@ func runMove(ctx context.Context, cmd *cobra.Command, g *globals, o *moveOpts) e
 // moveOne runs one workspace in .groundstate/work/<ws>/, which holds only the
 // generated backend block and is removed afterwards.
 func moveOne(ctx context.Context, root string, m *manifest.Manifest, ws *manifest.Workspace, src []byte, eng manifest.Engine, path string, out io.Writer) (state.MoveResult, error) {
+	// Validate() restricts names; check again here because this deletes.
+	if !filepath.IsLocal(ws.Name) || filepath.Base(ws.Name) != ws.Name {
+		return state.MoveResult{}, fmt.Errorf("workspace name %q cannot be a directory name", ws.Name)
+	}
 	dir := filepath.Join(root, ".groundstate", "work", ws.Name)
 	if err := os.RemoveAll(dir); err != nil {
 		return state.MoveResult{}, err
