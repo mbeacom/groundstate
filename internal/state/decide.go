@@ -62,6 +62,12 @@ func Decide(in Input) Decision {
 	if tgt.FormatVersion != SupportedFormatVersion {
 		return refuse(false, fmt.Sprintf("target state format version %d is not supported", tgt.FormatVersion))
 	}
+	// An empty target (no resources, no outputs) holds nothing to lose,
+	// whatever its lineage: azurerm creates one on first init. Unless the
+	// source is identical (idempotent re-run of an empty move), push.
+	if tgt.Empty && !(tgt.Lineage == src.Lineage && tgt.PayloadHash == src.PayloadHash) {
+		return Decision{Action: ActionPush, Reason: "target holds an empty state"}
+	}
 
 	if tgt.Lineage != src.Lineage {
 		return forceable(in.Force, fmt.Sprintf("target lineage %s differs from source lineage %s", tgt.Lineage, src.Lineage))

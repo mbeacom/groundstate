@@ -31,6 +31,10 @@ type Snapshot struct {
 	PayloadHash string `json:"payloadHash"`
 	// Resources is the number of resource entries, for evidence.
 	Resources int `json:"resources"`
+	// Empty is true when the state has no resources and no outputs, the
+	// same test Terraform's own state push uses. azurerm writes such a
+	// state, with a fresh lineage, the first time init touches a key.
+	Empty bool `json:"empty"`
 }
 
 // ErrNotState means the input is not a usable state file. Messages built from
@@ -74,6 +78,8 @@ func Inspect(raw []byte) (Snapshot, error) {
 	if rs, ok := doc["resources"].([]any); ok {
 		s.Resources = len(rs)
 	}
+	outs, _ := doc["outputs"].(map[string]any)
+	s.Empty = s.Resources == 0 && len(outs) == 0
 
 	delete(doc, "serial")
 	delete(doc, "terraform_version")
