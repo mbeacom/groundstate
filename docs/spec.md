@@ -55,7 +55,10 @@ target:
     resourceGroup: rg-tfstate-prod
     storageAccount: sttfstateprod001
   pipeline: github-actions   # github-actions | azure-devops
-  identity: federated
+  identity:
+    type: federated            # federated only in v1
+    tenantId: 00000000-0000-0000-0000-000000000000
+    clientId: 00000000-0000-0000-0000-000000000000   # app registration or UAMI; IDs only, never secrets
 workspaces:
   - name: payments-core-prod
     repo: github.com/contoso/payments-core
@@ -67,8 +70,13 @@ workspaces:
     scope:             # used by reconstruct only
       resourceGroups: [rg-payments-prod]
     status:
-      phase: verified  # discovered | planned | targeted | moved | rewritten | verified | failed
-      lastPlanExitCode: 0
+      phase: verified  # see §3.1 for the phase graph
+      reason: ""       # required when phase is failed or blocked
+      updatedAt: 2026-12-14T15:02:11Z
+      plan:
+        terraformExitCode: 2        # raw, informational only (see §4.1)
+        imports: 0
+        blocking: 0                 # count of non-allowlisted resource_changes
       evidence: evidence/payments-core-prod/2026-12-14T15-02Z.json
 unsupported:
   - workspace: payments-core-prod
@@ -79,6 +87,46 @@ unsupported:
 
 The manifest schema is versioned. Generate a JSON Schema from Go types for editor validation.
 
+### 3.1 Manifest rules (M1)
+
+**Phases.** `status.phase` moves forward only along the graph for its strategy:
+
+| Strategy | Phase sequence |
+| --- | --- |
+| `move` | `discovered` → `planned` → `targeted` → `moved` → `rewritten` → `verified` |
+| `reconstruct` | `discovered` → `planned` → `targeted` → `reconstructed` → `rewritten` → `verified` |
+| `defer` | `discovered` → `planned` (terminal until the strategy changes) |
+
+- Any phase can go to `failed` (a gate tripped or a command errored) or `blocked` (needs a human, for example an ambiguous match or a `move` refusal). Both require a non-empty `status.reason`.
+- Re-running the command that failed retries from the last good phase. Only a strategy change resets `phase` to `planned`.
+- In M1, `target` is satisfied when the backend container already exists and is recorded. Provisioning comes in M2.
+
+**`stateSource` schemes.**
+
+| Scheme | Meaning |
+| --- | --- |
+| `backup://<path>` | Path relative to the manifest file |
+| `file://<absolute path>` | Absolute local path |
+| `hcp://<org>/<workspace>` | Pull current state through the HCP/TFE API; needs `source.type` `hcp` or `tfe` |
+
+- Empty or absent means no copy exists, so `plan` selects `reconstruct`.
+- Anything else is a validation error. State files themselves are never committed (see `.gitignore`).
+
+**Source types.**
+
+| `source.type` | Requires | Forbids |
+| --- | --- | --- |
+| `hcp` | `organization`; `hostname` defaults to `app.terraform.io` | — |
+| `tfe` | `organization` and `hostname` | — |
+| `offline` | nothing | `hcp://` state sources |
+
+**Writers.** At most one process mutates a given workspace's entry at a time.
+- In CI this is enforced with `concurrency: groundstate-<workspace>` (Actions) or an exclusive lock (ADO).
+- Locally, commands take an advisory lock file next to the manifest.
+- Commands rewrite only the `status` subtree of the workspaces they touch, so concurrent runs on *different* workspaces produce mergeable diffs.
+
+**Validation.** Unknown fields are an error under `v1alpha1`. That's strict on purpose, so typos never pass silently.
+
 ## 4. Commands
 
 All commands support `--manifest`, `--dry-run`, `--output json|table`, and `--workspace` (filter, repeatable).
@@ -88,19 +136,107 @@ All commands support `--manifest`, `--dry-run`, `--output json|table`, and `--wo
 | `discover` | TFC API *or* repos | manifest (workspaces, vars metadata, varsets, VCS links, run triggers, policies) | Offline mode scans repos for `cloud`/`remote` blocks. Never reads sensitive values. |
 | `plan` | manifest | manifest (strategy, container/key, scope defaults), human report | Picks `move` when a state source exists, otherwise `reconstruct`. |
 | `target` | manifest | Azure resources; pipeline files; federated credentials | Emits Terraform/Bicep for the backend rather than calling ARM directly by default (`--apply` to provision). |
-| `move` | state source | target blob | Validates lineage/serial/version; refuses to overwrite a newer serial without `--force`. |
+| `move` | state source | target blob | Validates lineage/serial/version per §4.2; refuses to overwrite a newer serial without `--force`. |
 | `reconstruct` | Azure (ARG/aztfexport) + repo config | `imports.tf` per workspace | Generates import blocks mapped to existing config addresses; never writes resource config. |
 | `rewrite` | repo | branch + PR | HCL rewrite preserving comments/formatting. |
-| `verify` | target | evidence pack | Runs `init -reconfigure` + `plan -detailed-exitcode`; exit 0 is required to reach `verified`. |
+| `verify` | target | evidence pack | Runs `init -reconfigure`, `plan -out`, and `show -json`; classifies per §4.1. Zero changes are required to reach `verified`. |
 | `report` | manifest + evidence | Markdown/HTML exit-plan report | Built for a risk reviewer. |
 
 ### Safety invariants
 
+These restate [ADR-0004](adr/0004-safety-invariants.md), which governs if the two disagree.
+
 1. Never delete or mutate anything in the source.
-2. Never `apply` anything except an import-only plan, and only with `--apply-imports`.
-3. A plan with any `update`, `replace`, or `delete` blocks the workspace at `failed` with the diff attached.
+2. Never `apply` anything except an import-only plan (§4.1 classification `import-only`), and only with `--apply-imports`.
+3. A plan with any `update`, `replace`, or `delete` blocks the workspace at `failed` with the diff attached. (§4.1 applies this as an allowlist, so `create` and `forget` block too; see the open question in §9.)
 4. Secrets never hit logs, the manifest, or evidence. Redact by default.
-5. Every mutating step is idempotent and records its result before moving on.
+5. `move` refuses to overwrite a target state with a higher serial unless forced (§4.2).
+6. Every mutating step is idempotent and records its result before moving on ([ADR-0003](adr/0003-manifest-driven-workflow.md)).
+
+### 4.1 `verify` contract
+
+**Classification.** Never use `terraform plan -detailed-exitcode` to decide success. An import-only plan exits `2`, exactly like a plan with real changes (observed on Terraform 1.13.3). Instead:
+
+1. Run `terraform init -reconfigure -input=false`, then `terraform plan -input=false -lock-timeout=5m -out=<tmp>`, then `terraform show -json <tmp>`.
+2. Classify each entry of `resource_changes[]` by `change.actions`:
+
+   | `change.actions` | Classification |
+   | --- | --- |
+   | `["no-op"]` without `change.importing` | unchanged |
+   | `["no-op"]` with `change.importing` | import |
+   | `["read"]` (data sources) | allowed |
+   | anything else, including `create`, `update`, `delete`, `["delete","create"]`, `["create","delete"]`, `forget`, and any future action | **blocking** |
+
+   An import whose `actions` is `["update"]` is blocking.
+3. The workspace classification:
+
+   | Plan contents | Classification |
+   | --- | --- |
+   | No blocking entries and no imports | `clean` |
+   | Imports, no blocking entries | `import-only` |
+   | Any blocking entry | `dirty` |
+
+4. Output changes (`output_changes`) are recorded in evidence but don't block.
+5. `resource_drift` is recorded in evidence but doesn't block on its own. Drift that leads to a change shows up in `resource_changes`.
+
+**Phase result.**
+
+| Result | Phase | Notes |
+| --- | --- | --- |
+| `clean` | `verified` | |
+| `import-only` | `failed` | reason `imports pending; run reconstruct --apply-imports` |
+| `dirty` | `failed` | the redacted diff is attached to evidence |
+| Terraform error (exit 1, init or lock failure) | `failed` | reason taken from stderr, redacted |
+
+**CLI exit codes**, aggregated over every workspace the command selected:
+
+| Code | Meaning |
+| --- | --- |
+| `0` | Every selected workspace ended `verified` (or was already `verified` and unchanged) |
+| `1` | groundstate itself failed: usage error, unreadable manifest, missing `terraform` binary |
+| `2` | At least one workspace ended `failed` |
+| `3` | No workspace `failed`, but at least one ended `blocked` |
+
+- If both 2 and 3 apply, the code is `2`.
+- `--output json` prints one result object per workspace: `name`, `phase`, `classification`, `terraformExitCode`, `blocking[]` (addresses only), `evidence`.
+
+**Evidence.** Each run writes `evidence/<workspace>/<UTC timestamp>.json` containing:
+- Terraform version
+- provider lock hashes
+- commit SHA
+- the plan JSON with sensitive values removed
+- the classification
+- the identity that ran it (client ID, not token)
+
+### 4.2 `move` rules
+
+`move` writes state only through `terraform state push` (via `terraform-exec`) against the configured `azurerm` backend. That way it inherits Terraform's blob-lease locking and its lineage and serial checks. It never writes the blob directly.
+
+**Pre-checks**, any of which → `blocked`:
+- The source parses as state format version 4.
+- The source `terraform_version` ≤ the pinned Terraform CLI.
+- The workspace's config no longer contains a `cloud {}` or `backend "remote"` block. If it does, `rewrite` must run first, or `move` uses a temporary override file outside the repo.
+
+**Decision table** (S = source, T = current target):
+
+| T exists? | Lineage | Serial | Content | Action |
+| --- | --- | --- | --- | --- |
+| no | — | — | — | push |
+| yes | equal | S > T | — | push |
+| yes | equal | S = T | identical (SHA-256 of normalized JSON) | no-op; phase `moved` (idempotent re-run) |
+| yes | equal | S = T | differs | refuse → `blocked` |
+| yes | equal | S < T | — | refuse → `blocked`, unless `--force` |
+| yes | differs | any | — | refuse → `blocked`, unless `--force` |
+
+Terraform's own `state push` enforces the same refusals (observed on Terraform 1.13.3, local backend; azurerm needs a sandbox run).
+
+`--force`:
+- applies to one workspace at a time and can't be combined with a multi-workspace filter
+- first downloads the current target to `evidence/<workspace>/pre-force-<timestamp>.tfstate`, kept local and never committed
+- relies on the container's blob versioning as the restore path
+- records the override and its operator in evidence
+
+After a push, `move` re-pulls the state and checks that the lineage, serial and resource address set match the source before recording `moved`.
 
 ## 5. Reconstruct algorithm (v1)
 
@@ -148,7 +284,7 @@ The matcher is the core IP. It needs a strong fixture-based test corpus.
 
 | Milestone | Contents | Exit criteria |
 | --- | --- | --- |
-| M0 | Playbook published; repo scaffold; ADRs 0001–0003 | Playbook validated in a sandbox |
+| M0 | Playbook published; repo scaffold; ADRs 0001–0005 (0002–0004 accepted before M1 starts) | Playbook validated in a sandbox |
 | M1 (spike, ~2 weeks) | `discover` (offline + HCP), manifest, `rewrite`, `move`, `verify` | One sample workspace reaches `verified` |
 | M2 | `target` (backend + federated identity + GH Actions) | Pipeline-run plan exit 0 |
 | M3 | `reconstruct` v1 + matcher corpus | ≥80% auto-match on the sample estate, zero false matches |
@@ -163,3 +299,6 @@ The matcher is the core IP. It needs a strong fixture-based test corpus.
 - Private module registry: out of scope, or a simple "mirror to a Git tag / Azure Artifacts" helper?
 - OpenTofu support (state encryption, `tofu` binary) — cheap to add early?
 - Multi-cloud workspaces (AWS/GCP resources alongside Azure) — report only?
+- ADR-0004 invariant 3 lists `update`/`replace`/`delete`. §4.1 also blocks `create` and `forget`. Confirm the allowlist reading, or amend through a superseding ADR.
+- `target --apply` (M2) provisions backend resources. Is that inside invariant 2's "only `apply` an import-only plan"? Proposed reading: invariant 2 governs the *migrated workspaces'* state. Bootstrapping the backend is a separate, explicitly flagged operation with its own state.
+- `move` before `rewrite`: is a temporary backend override file acceptable, or must `rewrite` always come first?
