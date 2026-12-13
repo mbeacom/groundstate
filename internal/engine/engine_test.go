@@ -199,9 +199,11 @@ func TestInvariant5_ExecStatePushLocksAndNeverForces(t *testing.T) {
 	if err := x.StatePush(ctx, src); err != nil {
 		t.Fatalf("push: %v", err.(*Error).Detail)
 	}
-	got, err := x.StatePull(ctx)
-	if err != nil || !strings.Contains(string(got), `"lin-1"`) {
-		t.Fatalf("pull after push = %q, %v", got, err)
+	// Note: OpenTofu bumps the serial on push even on the local backend
+	// (3 lands as 4), like azurerm; Terraform's local backend keeps it.
+	baseline, err := x.StatePull(ctx)
+	if err != nil || !strings.Contains(string(baseline), `"lin-1"`) {
+		t.Fatalf("pull after push = %q, %v", baseline, err)
 	}
 
 	// Without -force the engine itself refuses these over a non-empty
@@ -218,8 +220,8 @@ func TestInvariant5_ExecStatePushLocksAndNeverForces(t *testing.T) {
 			t.Fatalf("engine accepted %s without -force", name)
 		}
 	}
-	if got, _ := x.StatePull(ctx); !strings.Contains(string(got), `"serial": 3`) {
-		t.Fatalf("target changed by refused pushes:\n%s", got)
+	if got, _ := x.StatePull(ctx); string(got) != string(baseline) {
+		t.Fatalf("target changed by refused pushes:\nbefore %s\nafter  %s", baseline, got)
 	}
 
 	var pushes int
