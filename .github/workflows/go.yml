@@ -35,3 +35,40 @@ jobs:
         run: go test -race -count=1 ./...
       - name: build
         run: go build -o /dev/null ./cmd/groundstate
+
+  # Engine integration tests against both engines (ADR-0006). No cloud
+  # credentials: fixtures use only terraform_data and a local backend.
+  engine:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - engine: terraform
+            version: 1.13.3
+          - engine: tofu
+            version: 1.13.11
+    env:
+      GROUNDSTATE_TEST_ENGINE: ${{ matrix.engine }}
+      GROUNDSTATE_TEST_ENGINE_VERSION: ${{ matrix.version }}
+      GROUNDSTATE_REQUIRE_ENGINE: "1"
+      CHECKPOINT_DISABLE: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - if: matrix.engine == 'terraform'
+        uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: ${{ matrix.version }}
+          terraform_wrapper: false
+      - if: matrix.engine == 'tofu'
+        uses: opentofu/setup-opentofu@a1320f892987e89d278cc92dc5adc984fb93aca4 # v2.0.2
+        with:
+          tofu_version: ${{ matrix.version }}
+          tofu_wrapper: false
+      - name: engine tests
+        run: go test -count=1 -v -run 'Engine|Exec|Resolve' ./internal/engine ./internal/cli

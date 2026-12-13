@@ -153,6 +153,7 @@ func newVerifyCmd(g *globals) *cobra.Command {
 			return nil
 		},
 	})
+	cmd.AddCommand(newVerifyRunCmd(g))
 	return cmd
 }
 

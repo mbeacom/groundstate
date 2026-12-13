@@ -151,7 +151,7 @@ All commands support `--manifest`, `--dry-run`, `--output json|table`, and `--wo
 | `move` | state source | target blob | Validates lineage/serial/version per §4.2; refuses to overwrite a newer serial without `--force`. |
 | `reconstruct` | Azure (Resource Graph + aztft type mapping) + repo config | `imports.tf` per workspace | Generates import blocks mapped to existing config addresses; never writes resource config. |
 | `rewrite` | repo | branch + PR | HCL rewrite preserving comments/formatting. |
-| `verify` | target | evidence pack | Runs `init -reconfigure`, `plan -out`, and `show -json`; classifies per §4.1. Zero changes are required to reach `verified`. |
+| `verify` | target | evidence pack | `verify run --workspace <name> --checkout <clone>` runs `init -reconfigure`, `plan -out`, and `show -json` in `<clone>/<path>`; classifies per §4.1. Zero changes are required to reach `verified`. `verify classify <plan.json>` classifies offline and changes nothing. |
 | `report` | manifest + evidence | Markdown/HTML exit-plan report | Built for a risk reviewer. |
 
 ### Safety invariants
@@ -200,7 +200,7 @@ In §4.1 and §4.2, `terraform` means the workspace's resolved engine binary (`t
 | `clean` | `verified` | |
 | `import-only` | `failed` | reason `imports pending; run reconstruct --apply-imports` |
 | `dirty` | `failed` | the redacted diff is attached to evidence |
-| Terraform error (exit 1, init or lock failure) | `failed` | reason taken from stderr, redacted |
+| Terraform error (exit 1, init or lock failure) | `failed` | reason names the failed step only (`engine plan failed`); evidence records the step. Engine stderr is never persisted, because it can quote values. `--show-engine-output` streams it to the operator's terminal. |
 
 **CLI exit codes**, aggregated over every workspace the command selected:
 
@@ -219,12 +219,13 @@ In §4.1 and §4.2, `terraform` means the workspace's resolved engine binary (`t
 - For the durable copy a risk reviewer needs, `report` (M4) uploads the redacted pack to an `evidence` container in the platform's own storage account.
 - That container has a time-based immutability (WORM) policy, so evidence can't be altered after the fact. It's a plain Azure primitive, per ADR-0005.
 - CI artifacts are a convenience copy only; their retention is too short for audit. Each run writes `evidence/<workspace>/<UTC timestamp>.json` containing:
-- Terraform version
-- provider lock hashes
+- engine name and version, and the groundstate version
+- the SHA-256 of `.terraform.lock.hcl` (the provider pins and hashes)
 - commit SHA
-- the plan JSON with sensitive values removed
-- the classification
+- the classification, with addresses and action names only. No resource or output **values** are kept, sensitive or not, which is stricter than redacting the plan JSON (ADR-0004 invariant 4).
 - the identity that ran it (client ID, not token)
+
+Evidence files are created with mode `0600` and never overwritten. Before running any engine, `verify run` checks every selected workspace: it's in the manifest, its phase may move to `verified` (§3.1), its directory exists, and the pinned engine binary reports exactly the pinned version. Any failure there exits `1` and changes nothing.
 
 ### 4.2 `move` rules
 
