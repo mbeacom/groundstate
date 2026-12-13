@@ -71,12 +71,27 @@ func ManagedResources(dir string) (Resources, error) {
 		body *hclsyntax.Body
 	}
 	var files []parsed
+	overridden := map[string]string{}
 	for _, e := range entries {
 		n := e.Name()
 		if e.IsDir() {
 			continue
 		}
 		switch {
+		case isOverride(n):
+			// Override files merge into other blocks; their effect isn't
+			// modelled, so every address they touch is marked unexpanded.
+			out.Incomplete = append(out.Incomplete, n+" is an override file: addresses it overrides are not matched")
+			if src, err := os.ReadFile(filepath.Join(dir, n)); err == nil {
+				if f, diags := hclsyntax.ParseConfig(src, n, hcl.InitialPos); !diags.HasErrors() {
+					for _, b := range f.Body.(*hclsyntax.Body).Blocks {
+						if b.Type == "resource" && len(b.Labels) == 2 {
+							overridden[b.Labels[0]+"."+b.Labels[1]] = n
+						}
+					}
+				}
+			}
+			continue
 		case strings.HasSuffix(n, ".tf.json"), strings.HasSuffix(n, ".tofu"), strings.HasSuffix(n, ".tofu.json"):
 			out.Incomplete = append(out.Incomplete, n+" was not read")
 			continue
@@ -154,9 +169,25 @@ func ManagedResources(dir string) (Resources, error) {
 		vars["azurerm_resource_group"] = cty.ObjectVal(rgs)
 	}
 
+	declared := map[string]int{}
+	for _, b := range blocks {
+		declared[b.Labels[0]+"."+b.Labels[1]]++
+	}
 	for _, b := range blocks {
 		rb := ResourceBlock{Type: b.Labels[0], Label: b.Labels[1], File: fileOf[b], Line: b.TypeRange.Start.Line}
 		addr := rb.Type + "." + rb.Label
+		switch {
+		case !hclsyntax.ValidIdentifier(rb.Type) || !hclsyntax.ValidIdentifier(rb.Label):
+			rb.Unexpanded = "resource type or name is not a valid identifier"
+		case declared[addr] > 1:
+			rb.Unexpanded = "declared more than once"
+		case overridden[addr] != "":
+			rb.Unexpanded = "overridden in " + overridden[addr]
+		}
+		if rb.Unexpanded != "" {
+			out.Blocks = append(out.Blocks, rb)
+			continue
+		}
 		ctx := &hcl.EvalContext{Variables: vars, Functions: staticFuncs}
 		inst := func(suffix string, extra map[string]cty.Value) {
 			c := ctx.NewChild()
@@ -255,7 +286,7 @@ func forEachKeys(v cty.Value) ([]string, []cty.Value, error) {
 	case t.IsSetType():
 		for it := v.ElementIterator(); it.Next(); {
 			_, e := it.Element()
-			if e.Type() != cty.String {
+			if e.IsNull() || e.Type() != cty.String {
 				return nil, nil, fmt.Errorf("for_each set is not of strings")
 			}
 			keys = append(keys, e.AsString())
@@ -289,4 +320,11 @@ func hclQuote(s string) (string, bool) {
 	}
 	b.WriteByte('"')
 	return b.String(), true
+}
+
+// isOverride reports Terraform's override file naming: override.tf,
+// override.tf.json, and *_override.tf(.json).
+func isOverride(n string) bool {
+	base := strings.TrimSuffix(strings.TrimSuffix(n, ".json"), ".tf")
+	return (strings.HasSuffix(n, ".tf") || strings.HasSuffix(n, ".tf.json")) && (base == "override" || strings.HasSuffix(base, "_override"))
 }

@@ -425,10 +425,13 @@ Builds on proposed [ADR-0007](adr/0007-azure-type-mapping-via-aztft.md). Matcher
    - **Variables are never resolved**: tfvars, the environment and HCP workspace settings can all override a default.
    - `count` and `for_each` expand when literal, and keys are HCL-escaped in addresses. Otherwise the block is reported as missing, with the reason.
    - Child modules, `.tf.json` and `.tofu` files are reported as incomplete.
+   - Override files (`override.tf`, `*_override.tf`) are reported as incomplete, and every address they override is left unmatched, because their merge isn't modelled.
+   - These are also left unmatched: addresses declared twice, labels that aren't valid identifiers, and `for_each` sets with a null element.
 2. **Type mapping** (`Aztft`): `magodo/aztft` with `allowAPI=false`, so it makes no Azure calls and needs no credentials. Probed on aztft v0.3.0:
    - Most IDs map to exactly one type. A storage account maps to `azurerm_storage_account` only: the `…_queue_properties`/`…_table_properties` split needs the API.
-   - Web apps and VMs map to several types (Linux/Windows, function/web/logic). The config's type picks among them, and the match carries a note. A wrong pick shows as a replace in `plan`, which `verify` blocks.
+   - Web apps and VMs map to several types (Linux/Windows, function/web/logic). The config's type picks among them, and the match carries a note. We expect a wrong pick to show as a replace in `plan`, which `verify` blocks. **Unverified:** not yet run in a sandbox.
    - A type whose import ID needs the API is reported, never guessed.
+   - Confirmed from source: with `allowAPI=false`, aztft's resolver, the populate step and the dynamic ID builder never run. aztft does link `azidentity` and 31 ARM client packages, about 14 MB.
    - Resource names keep their case.
 3. **Rules**, strongest first. A rule that finds several candidates stops (ambiguous) and never falls through to a weaker one:
 
@@ -439,11 +442,26 @@ Builds on proposed [ADR-0007](adr/0007-azure-type-mapping-via-aztft.md). Matcher
    | `name` | literal name equal, resource group not literal, exactly one live resource of the type has that name | yes |
    | `unique-type` | no literal name; config has exactly one instance of the type and no unexpanded block of it; exactly one live candidate (narrowed by a literal resource group) | **commented out**, for a human to confirm |
 
+   - **Child and extension resources** match by name only as *inferred*, commented out unless tagged. That covers subnets, SQL databases, slots, diagnostic settings and subscription-scope role assignments. Their name is unique only under a parent the config doesn't pin; a subnet `default` exists in every VNet.
+   - A live resource tagged for a *different* address is never claimed by a weaker rule.
+   - `unique-type` is off whenever anything in the module wasn't read, because "exactly one instance in config" is then unknown.
+
    A literal name with no live match is **missing**: it never falls back to `unique-type`. Every match is one-to-one. A live ID claimed by two addresses makes both ambiguous. Non-`azurerm` resources (`random_*`, `terraform_data`, `tls_*`) are **gaps**: plan will propose creating them. Unclaimed live resources are **orphans**.
 4. **Emit** `groundstate_imports.tf`: only `import` blocks, each preceded by its rule. Inferred matches are commented out. Import IDs are quoted by hclwrite, so `${` can't become a template. The file starts with a marker, and a file without the marker is never overwritten. Re-running with the same result writes nothing.
 5. Run `plan`. Success is imports only, with zero changes.
 
-**Corpus** (`internal/reconstruct/match_test.go`): 15 cases plus a config-fixture end-to-end test. Each safety rule was mutation-checked against it: one-to-one, unique-type preconditions, RG narrowing, no fall-back after a literal miss, duplicate tags, name in the wrong RG, inferred commented out, name comparison, and never overwriting a foreign file.
+**Corpus** (`internal/reconstruct/match_test.go`): 18 cases, a config-fixture end-to-end test, and render tests. Each safety rule was mutation-checked against it:
+- one-to-one matching
+- unique-type preconditions, including being off for an incomplete module
+- RG narrowing
+- no fall-back after a literal miss
+- duplicate tags, and a contradicting tag
+- name in the wrong RG
+- child resources inferred
+- inferred matches commented out
+- name comparison
+- override, duplicate and null-key blocks unmatched
+- never overwriting a foreign file
 
 ## 6. Architecture
 

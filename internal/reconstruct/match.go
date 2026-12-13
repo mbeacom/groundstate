@@ -5,6 +5,8 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore/arm"
+
 	"github.com/mbeacom/groundstate/internal/config"
 )
 
@@ -32,13 +34,10 @@ const (
 	// and exactly one live resource of that type has the name.
 	RuleName Rule = "name"
 	// RuleUniqueType: no literal name, but config has exactly one instance
-	// of the type and the scope has exactly one live resource of it. This is
-	// inferred, so it's emitted commented out for a human to confirm.
+	// of the type and the scope has exactly one live resource of it. Always
+	// inferred.
 	RuleUniqueType Rule = "unique-type"
 )
-
-// Inferred reports whether a rule needs a human to confirm it.
-func (r Rule) Inferred() bool { return r == RuleUniqueType }
 
 // Match is one expected address bound to one live resource.
 type Match struct {
@@ -47,6 +46,11 @@ type Match struct {
 	ID       string `json:"id"`
 	ImportID string `json:"importId"`
 	Rule     Rule   `json:"rule"`
+	// Inferred matches are emitted commented out for a human to confirm:
+	// unique-type matches, and name matches on child or extension
+	// resources, whose name is only unique under a parent the config
+	// doesn't pin (a subnet "default" exists in every virtual network).
+	Inferred bool   `json:"inferred"`
 	Note     string `json:"note,omitempty"`
 }
 
@@ -81,7 +85,7 @@ type Result struct {
 func (r Result) Counts() map[string]int {
 	inferred := 0
 	for _, m := range r.Matches {
-		if m.Rule.Inferred() {
+		if m.Inferred {
 			inferred++
 		}
 	}
@@ -153,7 +157,10 @@ func MatchResources(res config.Resources, live []Live, tm TypeMapper) Result {
 					pool = append(pool, p)
 				}
 			}
-			m, u := matchOne(b.Type, e, pool, perType[b.Type] == 1 && !unexpanded[b.Type])
+			// Unique-type needs to know every instance of the type, so it is
+			// off when anything in the module wasn't read.
+			only := perType[b.Type] == 1 && !unexpanded[b.Type] && len(res.Incomplete) == 0
+			m, u := matchOne(b.Type, e, pool, only)
 			if u != nil {
 				if u.missing {
 					r.Missing = append(r.Missing, *u)
@@ -239,10 +246,33 @@ func without(xs []string, x string) []string {
 
 func matchOf(t string, e config.Instance, p pair, rule Rule) *Match {
 	m := &Match{Address: e.Address, Type: t, ID: p.live.ID, ImportID: p.c.ImportID, Rule: rule}
-	if !p.c.Exact {
-		m.Note = "the Azure ID maps to several azurerm types; the config's type was used, so plan will show a replace if it is the wrong one"
+	var notes []string
+	switch {
+	case rule == RuleUniqueType:
+		m.Inferred = true
+	case rule != RuleTag && !topLevel(p.live.ID):
+		m.Inferred = true
+		notes = append(notes, "child or extension resource: its name is only unique under a parent the config doesn't pin")
 	}
+	if !p.c.Exact {
+		notes = append(notes, "the Azure ID maps to several azurerm types; the config's type was used")
+	}
+	m.Note = strings.Join(notes, "; ")
 	return m
+}
+
+// topLevel reports whether id is a resource group, or a resource directly
+// in one (not a child like a subnet, nor an extension like a diagnostic
+// setting).
+func topLevel(id string) bool {
+	rid, err := arm.ParseResourceID(id)
+	if err != nil {
+		return false
+	}
+	if strings.EqualFold(rid.ResourceType.String(), arm.ResourceGroupResourceType.String()) {
+		return true
+	}
+	return rid.Parent != nil && strings.EqualFold(rid.Parent.ResourceType.String(), arm.ResourceGroupResourceType.String())
 }
 
 // matchOne applies the rules in order. A rule that finds more than one
@@ -261,10 +291,16 @@ func matchOne(t string, e config.Instance, pool []pair, onlyOfType bool) (*Match
 		return nil, gone(reasonMissing)
 	}
 
-	var tagged []pair
+	var tagged, untagged []pair
 	for _, p := range pool {
-		if v, ok := tag(p.live, AddressTag); ok && v == e.Address {
+		v, ok := tag(p.live, AddressTag)
+		switch {
+		case ok && v == e.Address:
 			tagged = append(tagged, p)
+		case !ok:
+			// A resource tagged for another address is never claimed by a
+			// weaker rule.
+			untagged = append(untagged, p)
 		}
 	}
 	switch len(tagged) {
@@ -274,6 +310,10 @@ func matchOne(t string, e config.Instance, pool []pair, onlyOfType bool) (*Match
 	default:
 		return nil, un("several live resources carry the "+AddressTag+" tag for this address", tagged)
 	}
+	if len(untagged) == 0 {
+		return nil, gone("every live resource of this type is tagged for another address")
+	}
+	pool = untagged
 
 	if e.Name != "" {
 		var named []pair

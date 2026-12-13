@@ -77,6 +77,7 @@ func TestMatchCorpus(t *testing.T) {
 	const web = "Microsoft.Web/sites"
 	cases := []struct {
 		name string
+		inc  []string
 		cfg  []config.ResourceBlock
 		live []Live
 		want outcome
@@ -181,13 +182,35 @@ func TestMatchCorpus(t *testing.T) {
 			want: outcome{gaps: []string{"random_password.db", "terraform_data.x"}, orphans: 1},
 		},
 		{
+			name: "resource tagged for another address is never claimed by name",
+			cfg:  []config.ResourceBlock{blk("azurerm_key_vault", "kv", config.Instance{Name: "kv1", ResourceGroup: "rg-a"})},
+			live: []Live{{ID: resID("rg-a", kv, "kv1"), Name: "kv1", ResourceGroup: "rg-a", Tags: map[string]string{AddressTag: "azurerm_key_vault.other"}}},
+			want: outcome{missing: []string{"azurerm_key_vault.kv"}, orphans: 1},
+		},
+		{
+			name: "subnet with a common name in two VNets: ambiguous",
+			cfg:  []config.ResourceBlock{blk("azurerm_subnet", "s", config.Instance{Name: "default", ResourceGroup: "rg-a"})},
+			live: []Live{
+				{ID: resID("rg-a", "Microsoft.Network/virtualNetworks", "vn-a") + "/subnets/default", Name: "default", ResourceGroup: "rg-a"},
+				{ID: resID("rg-a", "Microsoft.Network/virtualNetworks", "vn-b") + "/subnets/default", Name: "default", ResourceGroup: "rg-a"},
+			},
+			want: outcome{ambiguous: []string{"azurerm_subnet.s"}, orphans: 2},
+		},
+		{
+			name: "incomplete module read: no unique-type inference",
+			inc:  []string{"module \"x\""},
+			cfg:  []config.ResourceBlock{blk("azurerm_key_vault", "kv", config.Instance{})},
+			live: []Live{{ID: resID("rg-a", kv, "kv1"), Name: "kv1", ResourceGroup: "rg-a"}},
+			want: outcome{ambiguous: []string{"azurerm_key_vault.kv"}, orphans: 1},
+		},
+		{
 			name: "nothing of the type in scope: missing",
 			cfg:  []config.ResourceBlock{blk("azurerm_key_vault", "kv", config.Instance{})},
 			want: outcome{missing: []string{"azurerm_key_vault.kv"}},
 		},
 	}
 	for _, c := range cases {
-		r := MatchResources(config.Resources{Blocks: c.cfg}, c.live, Aztft{})
+		r := MatchResources(config.Resources{Blocks: c.cfg, Incomplete: c.inc}, c.live, Aztft{})
 		check(t, c.name, r, c.want)
 	}
 }
@@ -216,26 +239,30 @@ func TestMatchConfigFixture(t *testing.T) {
 		{ID: resID("rg-shared", mi, "mi-0"), Name: "mi-0", ResourceGroup: "rg-shared"},
 		{ID: resID("rg-shared", mi, "mi-1"), Name: "mi-1", ResourceGroup: "rg-shared"},
 		{ID: resID("rg-pay-prod", vn, "vn-a"), Name: "vn-a", ResourceGroup: "rg-pay-prod"},
+		// Matches the overridden block's stale literal name: must not match.
+		{ID: resID("rg-net", "Microsoft.Network/publicIPAddresses", "pip-a"), Name: "pip-a", ResourceGroup: "rg-net"},
 	}
 	r := MatchResources(res, live, Aztft{})
 	check(t, "fixture", r, outcome{
 		matched: map[string]Rule{
 			"azurerm_resource_group.app":           RuleName,
 			"azurerm_storage_account.logs":         RuleNameRG,
-			"azurerm_key_vault.kv":                 RuleUniqueType,
 			"azurerm_user_assigned_identity.id[0]": RuleNameRG,
 			"azurerm_user_assigned_identity.id[1]": RuleNameRG,
 			`azurerm_virtual_network.net["a"]`:     RuleNameRG,
 		},
-		missing: []string{`azurerm_subnet.dyn`, `azurerm_virtual_network.net["b$${x}"]`},
-		gaps:    []string{"random_password.db"},
+		// The fixture has a child module, so unique-type is off: the key
+		// vault (non-literal name) is ambiguous, not inferred.
+		ambiguous: []string{"azurerm_key_vault.kv"},
+		missing:   []string{"azurerm_dns_zone.nulls", "azurerm_public_ip.pip", `azurerm_subnet.dyn`, `azurerm_virtual_network.net["b$${x}"]`},
+		gaps:      []string{"random_password.db"},
+		orphans:   2, // the ambiguous vault's candidate and the overridden IP
 	})
-	if len(r.Incomplete) != 1 {
+	if len(r.Incomplete) != 2 {
 		t.Errorf("incomplete = %v", r.Incomplete)
 	}
 
-	// The imports file holds only import blocks, parses, and comments out
-	// the inferred match.
+	// The imports file holds only import blocks and parses.
 	out := Render(r)
 	f, diags := hclsyntax.ParseConfig(out, ImportsFile, hcl.InitialPos)
 	if diags.HasErrors() {
@@ -250,10 +277,53 @@ func TestMatchConfigFixture(t *testing.T) {
 			t.Fatalf("non-import block %q in imports file", b.Type)
 		}
 	}
-	if len(body.Blocks) != 5 {
-		t.Fatalf("import blocks = %d, want 5 (inferred one commented)\n%s", len(body.Blocks), out)
+	if len(body.Blocks) != 5 || !strings.Contains(string(out), `to = azurerm_virtual_network.net["a"]`) {
+		t.Fatalf("import blocks = %d, want 5\n%s", len(body.Blocks), out)
 	}
-	if !strings.Contains(string(out), "# INFERRED") || !strings.Contains(string(out), `to = azurerm_virtual_network.net["a"]`) {
+}
+
+// Inferred matches (unique-type, child resources by name) are rendered
+// commented out, so applying the file never imports them.
+func TestRenderCommentsOutInferred(t *testing.T) {
+	cfg := config.Resources{Blocks: []config.ResourceBlock{
+		blk("azurerm_key_vault", "kv", config.Instance{}),
+		blk("azurerm_subnet", "default", config.Instance{Name: "default", ResourceGroup: "rg-a"}),
+		blk("azurerm_resource_group", "a", config.Instance{Name: "rg-a"}),
+	}}
+	live := []Live{
+		{ID: resID("rg-a", "Microsoft.KeyVault/vaults", "kv1"), Name: "kv1", ResourceGroup: "rg-a"},
+		{ID: resID("rg-a", "Microsoft.Network/virtualNetworks", "vn-b") + "/subnets/default", Name: "default", ResourceGroup: "rg-a"},
+		{ID: rgID("rg-a"), Name: "rg-a"},
+	}
+	r := MatchResources(cfg, live, Aztft{})
+	inferred := map[string]bool{}
+	for _, m := range r.Matches {
+		inferred[m.Address] = m.Inferred
+	}
+	if len(r.Matches) != 3 || !inferred["azurerm_key_vault.kv"] || !inferred["azurerm_subnet.default"] || inferred["azurerm_resource_group.a"] {
+		t.Fatalf("%+v", r.Matches)
+	}
+	out := Render(r)
+	f, diags := hclsyntax.ParseConfig(out, ImportsFile, hcl.InitialPos)
+	if diags.HasErrors() || len(f.Body.(*hclsyntax.Body).Blocks) != 1 {
+		t.Fatalf("only the resource group may be live in the file:\n%s", out)
+	}
+	if strings.Count(string(out), "# INFERRED") != 2 {
 		t.Fatalf("render:\n%s", out)
+	}
+}
+
+func TestTopLevel(t *testing.T) {
+	for id, want := range map[string]bool{
+		rgID("rg"): true,
+		resID("rg", "Microsoft.Network/virtualNetworks", "vn"):                                          true,
+		resID("rg", "Microsoft.Network/virtualNetworks", "vn") + "/subnets/s":                           false,
+		resID("rg", "Microsoft.Web/sites", "a") + "/providers/Microsoft.Insights/diagnosticSettings/d":  false,
+		sub + "/providers/Microsoft.Authorization/roleAssignments/11111111-1111-1111-1111-111111111111": false,
+		"not-an-id": false,
+	} {
+		if got := topLevel(id); got != want {
+			t.Errorf("topLevel(%s) = %v", id, got)
+		}
 	}
 }

@@ -42,10 +42,12 @@ func TestManagedResources(t *testing.T) {
 	if len(got) != len(want) {
 		t.Errorf("instances = %d, want %d", len(got), len(want))
 	}
-	if unexp["azurerm_subnet.dyn"] == "" {
-		t.Errorf("for_each over a variable must be unexpanded: %v", unexp)
+	for _, a := range []string{"azurerm_subnet.dyn", "azurerm_public_ip.pip", "azurerm_dns_zone.nulls"} {
+		if unexp[a] == "" {
+			t.Errorf("%s must be unexpanded (variable for_each, overridden, null key): %v", a, unexp)
+		}
 	}
-	if len(r.Incomplete) != 1 {
+	if len(r.Incomplete) != 2 {
 		t.Errorf("incomplete = %v", r.Incomplete)
 	}
 }
@@ -58,5 +60,22 @@ func TestHCLQuote(t *testing.T) {
 	}
 	if _, ok := hclQuote("a\nb"); ok {
 		t.Error("control character accepted")
+	}
+}
+
+// A block declared twice (an error Terraform would report) is never
+// matched: either name could be stale.
+func TestManagedResourcesDuplicateAddress(t *testing.T) {
+	r, err := ManagedResources("testdata/dupes")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(r.Blocks) != 2 {
+		t.Fatalf("blocks = %+v", r.Blocks)
+	}
+	for _, b := range r.Blocks {
+		if b.Unexpanded == "" || len(b.Instances) != 0 {
+			t.Fatalf("duplicate block not refused: %+v", b)
+		}
 	}
 }

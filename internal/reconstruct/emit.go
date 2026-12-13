@@ -40,7 +40,7 @@ func Render(r Result) []byte {
 			fmt.Fprintf(&b, "; %s", m.Note)
 		}
 		b.WriteString("\n")
-		if m.Rule.Inferred() {
+		if m.Inferred {
 			b.WriteString("# INFERRED: confirm this is the right resource, then uncomment.\n")
 			for _, line := range strings.Split(strings.TrimRight(text, "\n"), "\n") {
 				b.WriteString("# " + line + "\n")

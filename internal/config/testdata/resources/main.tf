@@ -45,3 +45,13 @@ module "child" {
 
 variable "kv_name" {}
 variable "subnets" {}
+
+resource "azurerm_public_ip" "pip" {
+  name                = "pip-a"
+  resource_group_name = "rg-net"
+}
+
+resource "azurerm_dns_zone" "nulls" {
+  for_each = toset(["a", null])
+  name     = each.key
+}
