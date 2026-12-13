@@ -150,7 +150,7 @@ All commands support `--manifest`, `--dry-run`, `--output json|table`, and `--wo
 | `plan` | manifest | manifest (strategy, container/key, scope defaults), human report | Picks `move` when a state source exists, otherwise `reconstruct`. |
 | `target` | manifest | Azure resources; pipeline files; federated credentials | Emits Terraform/Bicep for the backend rather than calling ARM directly by default (`--apply` to provision). |
 | `move` | state source | target blob | Validates lineage/serial/version per §4.2; refuses to overwrite a newer serial without `--force`. |
-| `reconstruct` | Azure (Resource Graph + aztft type mapping) + repo config | `imports.tf` per workspace | Generates import blocks mapped to existing config addresses; never writes resource config. |
+| `reconstruct` | Azure (Resource Graph + aztft type mapping) + repo config | `groundstate_imports.tf` per workspace | Generates import blocks mapped to existing config addresses, per §5; never writes resource config. (Matcher built; command next.) |
 | `rewrite` | repo | working-tree edit (M1); branch + PR later | `rewrite --workspace <name> --checkout <clone>`: HCL rewrite preserving comments/formatting, per §4.3. |
 | `verify` | target | evidence pack | `verify run --workspace <name> --checkout <clone>` runs `init -reconfigure`, `plan -out`, and `show -json` in `<clone>/<path>`; classifies per §4.1. Zero changes are required to reach `verified`. `verify classify <plan.json>` classifies offline and changes nothing. |
 | `secrets inventory` | repo config, tfvars, state source | evidence only | Names-only inventory and rotation report, per §4.5 (ADR-0008, proposed). |
@@ -414,17 +414,54 @@ Sandbox-checked 2026-12-13, with an app registration (`app.terraform.io` trust a
 
 ## 5. Reconstruct algorithm (v1)
 
-1. Parse the workspace config (`terraform-config-inspect` or HCL directly) into the expected resource addresses and types, expanding `count`/`for_each` where the keys are statically known.
-2. Enumerate live resources in scope with Azure Resource Graph, then map each ID to candidate `azurerm` types with the `magodo/aztft` library ([ADR-0007](adr/0007-azure-type-mapping-via-aztft.md)); aztfexport is not used at runtime. The mapping isn't 1:1: one Azure ID can yield several Terraform types (a storage account maps to `azurerm_storage_account` plus `…_queue_properties` and `…_table_properties`), so the matcher works on (ID, type) pairs.
-3. Match expected addresses to live IDs:
-   - exact name match on the `name` attribute when it's a literal
-   - tag hints (`groundstate:address`, or common tag conventions)
-   - type + resource group uniqueness (one candidate → match)
-   - otherwise mark **ambiguous** for a human, and never guess
-4. Emit `import {}` blocks for matches, plus a report of unmatched-expected and unmatched-live resources.
+Builds on proposed [ADR-0007](adr/0007-azure-type-mapping-via-aztft.md). Matcher, type mapping and import emitter are in `internal/reconstruct`; the Resource Graph lister and the `reconstruct` command come next, then `--apply-imports` (the one apply ADR-0004 allows) in its own change.
+
+1. **Expected addresses** (`config.ManagedResources`): every managed resource block in the root module, read with `hclsyntax`.
+   - `name` and `resource_group_name` are kept only when they evaluate to a literal from config alone. The evaluation can use:
+     - literal locals
+     - `azurerm_resource_group.<x>.name` of a group with a literal name
+     - `count.index`, `each.key` and `each.value`
+     - `toset`, `tolist` and `tomap`
+   - **Variables are never resolved**: tfvars, the environment and HCP workspace settings can all override a default.
+   - `count` and `for_each` expand when literal, and keys are HCL-escaped in addresses. Otherwise the block is reported as missing, with the reason.
+   - Child modules, `.tf.json` and `.tofu` files are reported as incomplete.
+   - Override files (`override.tf`, `*_override.tf`) are reported as incomplete, and every address they override is left unmatched, because their merge isn't modelled.
+   - These are also left unmatched: addresses declared twice, labels that aren't valid identifiers, and `for_each` sets with a null element.
+2. **Type mapping** (`Aztft`): `magodo/aztft` with `allowAPI=false`, so it makes no Azure calls and needs no credentials. Probed on aztft v0.3.0:
+   - Most IDs map to exactly one type. A storage account maps to `azurerm_storage_account` only: the `…_queue_properties`/`…_table_properties` split needs the API.
+   - Web apps and VMs map to several types (Linux/Windows, function/web/logic). The config's type picks among them, and the match carries a note. We expect a wrong pick to show as a replace in `plan`, which `verify` blocks. **Unverified:** not yet run in a sandbox.
+   - A type whose import ID needs the API is reported, never guessed.
+   - Confirmed from source: with `allowAPI=false`, aztft's resolver, the populate step and the dynamic ID builder never run. aztft does link `azidentity` and 31 ARM client packages, about 14 MB.
+   - Resource names keep their case.
+3. **Rules**, strongest first. A rule that finds several candidates stops (ambiguous) and never falls through to a weaker one:
+
+   | Rule | Condition | Emitted |
+   | --- | --- | --- |
+   | `tag` | the live resource's `groundstate:address` tag (tag name case-insensitive) equals the address | yes |
+   | `name+resource-group` | literal name and literal resource group both equal (case-insensitive) | yes |
+   | `name` | literal name equal, resource group not literal, exactly one live resource of the type has that name | yes |
+   | `unique-type` | no literal name; config has exactly one instance of the type and no unexpanded block of it; exactly one live candidate (narrowed by a literal resource group) | **commented out**, for a human to confirm |
+
+   - **Child and extension resources** match by name only as *inferred*, commented out unless tagged. That covers subnets, SQL databases, slots, diagnostic settings and subscription-scope role assignments. Their name is unique only under a parent the config doesn't pin; a subnet `default` exists in every VNet.
+   - A live resource tagged for a *different* address is never claimed by a weaker rule.
+   - `unique-type` is off whenever anything in the module wasn't read, because "exactly one instance in config" is then unknown.
+
+   A literal name with no live match is **missing**: it never falls back to `unique-type`. Every match is one-to-one. A live ID claimed by two addresses makes both ambiguous. Non-`azurerm` resources (`random_*`, `terraform_data`, `tls_*`) are **gaps**: plan will propose creating them. Unclaimed live resources are **orphans**.
+4. **Emit** `groundstate_imports.tf`: only `import` blocks, each preceded by its rule. Inferred matches are commented out. Import IDs are quoted by hclwrite, so `${` can't become a template. The file starts with a marker, and a file without the marker is never overwritten. Re-running with the same result writes nothing.
 5. Run `plan`. Success is imports only, with zero changes.
 
-The matcher is the core IP. It needs a strong fixture-based test corpus.
+**Corpus** (`internal/reconstruct/match_test.go`): 18 cases, a config-fixture end-to-end test, and render tests. Each safety rule was mutation-checked against it:
+- one-to-one matching
+- unique-type preconditions, including being off for an incomplete module
+- RG narrowing
+- no fall-back after a literal miss
+- duplicate tags, and a contradicting tag
+- name in the wrong RG
+- child resources inferred
+- inferred matches commented out
+- name comparison
+- override, duplicate and null-key blocks unmatched
+- never overwriting a foreign file
 
 ## 6. Architecture
 
@@ -439,7 +476,7 @@ The matcher is the core IP. It needs a strong fixture-based test corpus.
   internal/target/azure/  # backend, identity, Key Vault
   internal/pipeline/      # GH Actions / ADO templates (text/template, embedded)
   internal/state/         # pull/push, lineage checks
-  internal/reconstruct/   # ARG + aztfexport + matcher
+  internal/reconstruct/   # aztft type mapping + matcher + import emitter (ARG lister next)
   internal/rewrite/       # hclwrite edits, PR creation
   internal/verify/        # terraform-exec, evidence
   testdata/
