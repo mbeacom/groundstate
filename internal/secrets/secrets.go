@@ -139,35 +139,35 @@ type secretType struct{ rotation, step string }
 // in state. A type absent here but with sensitive_attributes is reported
 // with rotation "unknown".
 var secretTypes = map[string]secretType{
-	"random_password":                    {RotateInTerraform, "After verify: apply -replace=%s, then update every consumer."},
-	"random_string":                      {RotateInTerraform, "If used as a secret: apply -replace=%s after verify."},
-	"tls_private_key":                    {RotateInTerraform, "After verify: apply -replace=%s and reissue anything signed with it."},
-	"tls_self_signed_cert":               {RotateInTerraform, "After verify: apply -replace=%s."},
-	"azuread_application_password":       {RotateInTerraform, "After verify: apply -replace=%s; better, replace the password with a federated credential."},
-	"azuread_service_principal_password": {RotateInTerraform, "After verify: apply -replace=%s; better, replace the password with a federated credential."},
+	"random_password":                    {RotateInTerraform, "After verify: apply -replace for %s (add the instance key for count/for_each), then update every consumer."},
+	"random_string":                      {RotateInTerraform, "If used as a secret: apply -replace for %s after verify (add the instance key for count/for_each)."},
+	"tls_private_key":                    {RotateInTerraform, "After verify: apply -replace for %s and reissue anything signed with it."},
+	"tls_self_signed_cert":               {RotateInTerraform, "After verify: apply -replace for %s."},
+	"azuread_application_password":       {RotateInTerraform, "After verify: apply -replace for %s; better, replace the password with a federated credential."},
+	"azuread_service_principal_password": {RotateInTerraform, "After verify: apply -replace for %s; better, replace the password with a federated credential."},
 	"azuread_application_certificate":    {RotateInTerraform, "After verify: issue a new certificate and apply."},
-	"azurerm_storage_account":            {RotateAtSource, "az storage account keys renew for both keys of %s; better, disable shared-key access."},
-	"azurerm_key_vault_secret":           {RotateAtSource, "Set a new secret version for %s at its real source, then update the input that feeds it."},
-	"azurerm_cosmosdb_account":           {RotateAtSource, "az cosmosdb keys regenerate for %s (each key kind)."},
-	"azurerm_redis_cache":                {RotateAtSource, "az redis regenerate-keys for %s (primary and secondary)."},
-	"azurerm_container_registry":         {RotateAtSource, "az acr credential renew for %s, or disable the admin user."},
+	"azurerm_storage_account":            {RotateAtSource, "Regenerate both access keys of %s (one at a time, moving consumers between them); better, disable shared-key access."},
+	"azurerm_key_vault_secret":           {RotateAtSource, "Issue a new value for %s at its real source, then update the input that feeds it."},
+	"azurerm_cosmosdb_account":           {RotateAtSource, "Regenerate each key kind of %s, one at a time."},
+	"azurerm_redis_cache":                {RotateAtSource, "Regenerate the primary and secondary access keys of %s, one at a time."},
+	"azurerm_container_registry":         {RotateAtSource, "Regenerate the admin credentials of %s, or disable the admin user."},
 	"azurerm_servicebus_namespace":       {RotateAtSource, "Regenerate the authorization rule keys of %s."},
 	"azurerm_eventhub_namespace":         {RotateAtSource, "Regenerate the authorization rule keys of %s."},
-	"azurerm_kubernetes_cluster":         {RotateAtSource, "az aks rotate-certs for %s; rotate any kubeconfig HCP stored."},
+	"azurerm_kubernetes_cluster":         {RotateAtSource, "Rotate the cluster certificates of %s and any kubeconfig HCP stored."},
 	"azurerm_mssql_server":               {RotateInTerraform, "Change the admin password input for %s and apply after verify; better, use Entra-only auth."},
 	"azurerm_postgresql_flexible_server": {RotateInTerraform, "Change the admin password input for %s and apply after verify."},
 	"azurerm_mysql_flexible_server":      {RotateInTerraform, "Change the admin password input for %s and apply after verify."},
 	"azurerm_linux_virtual_machine":      {RotateInTerraform, "Change the admin password/SSH key input for %s and apply after verify."},
 	"azurerm_windows_virtual_machine":    {RotateInTerraform, "Change the admin password input for %s and apply after verify."},
 	"azurerm_search_service":             {RotateAtSource, "Regenerate the admin keys of %s."},
-	"azurerm_cognitive_account":          {RotateAtSource, "az cognitiveservices account keys regenerate for %s."},
-	"azurerm_application_insights":       {RotateNone, "Instrumentation keys are identifiers, not secrets; no rotation needed for %s."},
+	"azurerm_cognitive_account":          {RotateAtSource, "Regenerate the access keys of %s, one at a time."},
 }
 
 // Build assembles the report. raw is the workspace's state, or nil when no
 // usable state is available (the report is then marked incomplete).
 func Build(workspace string, mod config.Module, vars []config.VarFile, raw []byte, stateFile string) Report {
 	r := Report{Workspace: workspace}
+	unsourced := false
 	declared := map[string]bool{}
 	setBy := map[string][]string{}
 	for _, vf := range vars {
@@ -184,7 +184,12 @@ func Build(workspace string, mod config.Module, vars []config.VarFile, raw []byt
 		it := Item{Kind: KindInput, Name: v.Name, Sensitivity: sensitivityFor(v.Name, v.Sensitive), Required: v.Required,
 			Source: "variable block", Wiring: "TF_VAR_" + v.Name}
 		files := setBy[v.Name]
-		secret := it.Sensitivity != NotSensitive
+		if it.Sensitivity == NotSensitive && v.Required && len(files) == 0 {
+			// Its value lived only in HCP, where it may have been marked
+			// sensitive: unknown counts as secret (ADR-0008).
+			it.Sensitivity = Unknown
+		}
+		secret := it.Sensitivity == Sensitive || it.Sensitivity == LikelySecret
 		switch {
 		case secret:
 			it.KeyVaultSecret = keyVaultName(workspace, v.Name)
@@ -195,10 +200,11 @@ func Build(workspace string, mod config.Module, vars []config.VarFile, raw []byt
 			}
 		case len(files) > 0:
 			it.Rotation = RotateNone
-			it.Step = "Set in " + strings.Join(files, ", ") + "; check the file is passed (auto-loaded or -var-file)."
+			it.Step = "Set in " + strings.Join(files, ", ") + ". HCP workspace variables and priority variable sets overwrite tfvars (and TFE ignores terraform.tfvars), so check HCP did not set a different value; files that aren't auto-loaded need -var-file."
 		case v.Required:
-			it.Rotation = RotateNone
-			it.Step = "No default and no tfvars: the value lived in HCP. Re-enter it as a pipeline variable " + it.Wiring + "."
+			it.Rotation = RotateUnknown
+			it.Step = "No default and no tfvars: the value lived only in HCP, possibly marked sensitive there. Re-enter it as " + it.Wiring + "; if it is a credential, issue a new one and store it in Key Vault as " + keyVaultName(workspace, v.Name) + "."
+			unsourced = true
 		default:
 			it.Rotation = RotateNone
 			it.Step = "Has a default; check HCP did not override it."
@@ -229,6 +235,12 @@ func Build(workspace string, mod config.Module, vars []config.VarFile, raw []byt
 		}
 		r.Items = append(r.Items, Item{Kind: KindProvider, Name: p + " (" + pc.env + ")", Sensitivity: Sensitive, Source: "provider",
 			Rotation: pc.rotation, Step: pc.step})
+	}
+	if unsourced {
+		r.Incomplete = append(r.Incomplete, "some required inputs have no visible source; tfvars passed with -var-file from outside the module directory are not read")
+	}
+	for _, f := range mod.Unread {
+		r.Incomplete = append(r.Incomplete, f+" is not read (OpenTofu-only file); variables or providers it declares are missing")
 	}
 	if len(mod.ModuleCalls) > 0 {
 		r.Incomplete = append(r.Incomplete, fmt.Sprintf("child modules (%s) are not scanned; their providers and generated secrets appear only through state", strings.Join(mod.ModuleCalls, ", ")))
@@ -318,10 +330,10 @@ func fromState(raw []byte) ([]Item, []string) {
 	byAddr := map[string]*Item{}
 	var order []string
 	for _, res := range doc.Resources {
-		if res.Mode != "managed" {
-			continue
-		}
 		addr := res.Type + "." + res.Name
+		if res.Mode == "data" {
+			addr = "data." + addr
+		}
 		if res.Module != "" {
 			addr = res.Module + "." + addr
 		}
@@ -333,6 +345,9 @@ func fromState(raw []byte) ([]Item, []string) {
 			}
 		}
 		st, known := secretTypes[res.Type]
+		if res.Mode == "data" {
+			known = false // a data source reads a secret; it doesn't own it
+		}
 		if len(set) == 0 && !known {
 			continue
 		}
@@ -341,9 +356,8 @@ func fromState(raw []byte) ([]Item, []string) {
 			it = &Item{Kind: KindState, Name: addr, Sensitivity: Sensitive, Source: "state"}
 			if known {
 				it.Rotation, it.Step = st.rotation, fmt.Sprintf(st.step, addr)
-				if st.rotation == RotateNone {
-					it.Sensitivity = NotSensitive
-				}
+			} else if res.Mode == "data" {
+				it.Rotation, it.Step = RotateAtSource, "A data source read this secret at plan time and HCP stored it in state; rotate it where it lives."
 			} else {
 				it.Rotation, it.Step = RotateUnknown, "Attributes derived from sensitive values; find where the value comes from and rotate it there."
 			}

@@ -49,6 +49,9 @@ variable "sku" {
 variable "tier" {
   type = string
 }
+variable "replicas" {
+  type = object({ n = optional(number, 3), label = optional(string, "`+marker+`") })
+}
 module "net" {
   source = "./net"
 }
@@ -59,6 +62,7 @@ resource "random_password" "db" {
 	writeTF(t, d, "terraform.tfvars", "tier = \""+marker+"\"\nstray_secret = \""+marker+"\"\n")
 	writeTF(t, d, "prod.tfvars.json", `{"sku": "`+marker+`"}`)
 	writeTF(t, d, "broken.auto.tfvars", "x = ")
+	writeTF(t, d, "override.tofu", "variable \"hidden\" {}\n")
 	return d
 }
 
@@ -70,7 +74,8 @@ func stateWithMarker() []byte {
  {"mode":"managed","type":"terraform_data","name":"fed","instances":[{"attributes":{"input":{"` + marker + `":"` + marker + `"}},"sensitive_attributes":[[{"type":"get_attr","value":"input"},{"type":"index","value":{"value":"` + marker + `","type":"string"}}]]}]},
  {"module":"module.net","mode":"managed","type":"azurerm_storage_account","name":"sa","instances":[{"attributes":{"primary_access_key":"` + marker + `"},"sensitive_attributes":[]}]},
  {"mode":"managed","type":"terraform_data","name":"plain","instances":[{"attributes":{"input":"` + marker + `"},"sensitive_attributes":[]}]},
- {"mode":"data","type":"azurerm_client_config","name":"c","instances":[{"attributes":{"x":"` + marker + `"}}]}
+ {"mode":"data","type":"azurerm_client_config","name":"c","instances":[{"attributes":{"x":"` + marker + `"}}]},
+ {"mode":"data","type":"azurerm_key_vault_secret","name":"api","instances":[{"attributes":{"value":"` + marker + `"},"sensitive_attributes":[[{"type":"get_attr","value":"value"}]]}]}
 ]}`)
 }
 
@@ -126,7 +131,14 @@ func TestBuild(t *testing.T) {
 	if s := check("sku", KindInput, NotSensitive, RotateNone); !strings.Contains(s.Step, "prod.tfvars.json") {
 		t.Errorf("sku step = %q", s.Step)
 	}
-	check("tier", KindInput, NotSensitive, RotateNone)
+	if s := check("tier", KindInput, NotSensitive, RotateNone); !strings.Contains(s.Step, "overwrite tfvars") {
+		t.Errorf("tier step = %q", s.Step)
+	}
+	check("replicas", KindInput, Unknown, RotateUnknown)
+	check("data.azurerm_key_vault_secret.api", KindState, Sensitive, RotateAtSource)
+	if _, ok := by["data.azurerm_client_config.c"]; ok {
+		t.Error("data source without sensitive attributes listed")
+	}
 	check("stray_secret", KindUndeclared, Unknown, RotateAtSource)
 	check("azurerm (ARM_CLIENT_ID, ARM_TENANT_ID, ARM_SUBSCRIPTION_ID, ARM_USE_OIDC)", KindProvider, Sensitive, RotateInEntra)
 	check("acme", KindProvider, Unknown, RotateUnknown)
@@ -149,7 +161,7 @@ func TestBuild(t *testing.T) {
 	}
 	check("backups/payments-prod.tfstate", KindArtifact, Sensitive, ProtectArtifact)
 	notes := strings.Join(r.Incomplete, "|")
-	for _, want := range []string{"broken.auto.tfvars does not parse", "child modules (net)"} {
+	for _, want := range []string{"broken.auto.tfvars does not parse", "child modules (net)", "override.tofu is not read", "no visible source"} {
 		if !strings.Contains(notes, want) {
 			t.Errorf("incomplete %q missing: %v", want, r.Incomplete)
 		}

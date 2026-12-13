@@ -369,9 +369,11 @@ groundstate reads only the lineage and serial of an encrypted file and never dec
 | Item | From | Rotation |
 |---|---|---|
 | declared variable, `sensitive = true` or a secret-like name (`password`, `token`, `api_key`, …) | `variable` blocks | `rotate-at-source`, with a proposed Key Vault secret `<workspace>--<variable>` and `TF_VAR_<variable>` wiring |
-| other declared variable | `variable` blocks + tfvars | `none`; says whether a default or a tfvars file supplies it, or that the value lived in HCP and must be re-entered |
+| other declared variable with a default or a tfvars entry | `variable` blocks + tfvars | `none`, with a caveat: HCP workspace variables and priority variable sets overwrite `terraform.tfvars` and `*.auto.tfvars`, and TFE ignores `terraform.tfvars` ([HCP variable precedence](https://developer.hashicorp.com/terraform/cloud-docs/variables), doc-checked 2026-12-13) |
+| declared variable with no default and no tfvars entry | `variable` blocks | sensitivity **unknown** (its value lived only in HCP, maybe marked sensitive there): `unknown`, re-enter it, and rotate it if it is a credential |
 | name set in tfvars but not declared | tfvars | `rotate-at-source` (sensitivity unknown counts as secret) |
 | provider credentials (`azurerm`/`azuread`/`azapi` → `ARM_*` and OIDC, plus `github`, `tfe` and others; unlisted providers → `unknown`) | providers | `rotate-in-entra` or `rotate-at-source` |
+| data source with `sensitive_attributes` (a secret it read, stored in state) | state | `rotate-at-source` |
 | resource with `sensitive_attributes`, or a known secret-bearing type (`random_password`, `tls_private_key`, `azuread_application_password`, storage, Cosmos DB, Redis, ACR keys, …) | state | per type; `unknown` when only `sensitive_attributes` say so. Paths only; index keys render as `[*]` |
 | sensitive output | state | `none` (consumers need the new value) |
 | the state backup itself | `stateSource` | `protect` |
@@ -381,6 +383,10 @@ The report is marked **incomplete** when:
 - the state was written by Terraform older than 0.15, which has no `sensitive_attributes`
 - a tfvars file doesn't parse
 - the module calls child modules, which aren't scanned
+- `*.tofu` files are present (not read)
+- required inputs have no visible source (tfvars passed with `-var-file` from outside the directory aren't read)
+
+A directory with no `*.tf` files, or one that doesn't parse, is refused. Variable type expressions aren't kept, because `optional(T, default)` embeds values. Rotation steps describe the action, not exact `az` commands, which are not yet doc-checked.
 
 Tests feed a marker through every source and assert it reaches no report, table, JSON or evidence. No act-mode: groundstate doesn't rotate, delete credentials or write to Key Vault (ADR-0008 §3).
 

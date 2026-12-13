@@ -25,10 +25,13 @@ import (
 // quotes configuration.
 var ErrUnreadable = errors.New("configuration does not parse")
 
+// ErrNoConfig means the directory has no *.tf or *.tf.json files.
+var ErrNoConfig = errors.New("no *.tf files in the directory")
+
 // Variable is a declared input variable, without its default or description.
 type Variable struct {
+	// The type expression is not kept: optional(T, default) embeds values.
 	Name      string `json:"name"`
-	Type      string `json:"type,omitempty"`
 	Sensitive bool   `json:"sensitive"`
 	// Required is true when the variable has no default.
 	Required bool `json:"required"`
@@ -57,17 +60,38 @@ type Module struct {
 	// Providers are the local names of required or configured providers.
 	Providers   []string `json:"providers"`
 	ModuleCalls []string `json:"moduleCalls,omitempty"`
+	// Unread lists config files present but not read (*.tofu,
+	// *.tofu.json: OpenTofu loads them, terraform-config-inspect doesn't).
+	Unread []string `json:"unread,omitempty"`
 }
 
 // Load reads the root module in dir (not its child modules).
 func Load(dir string) (Module, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return Module{}, err
+	}
+	var unread []string
+	hasTF := false
+	for _, e := range entries {
+		n := e.Name()
+		switch {
+		case strings.HasSuffix(n, ".tf") || strings.HasSuffix(n, ".tf.json"):
+			hasTF = true
+		case strings.HasSuffix(n, ".tofu") || strings.HasSuffix(n, ".tofu.json"):
+			unread = append(unread, n)
+		}
+	}
+	if !hasTF {
+		return Module{}, ErrNoConfig
+	}
 	m, diags := tfconfig.LoadModule(dir)
 	if diags.HasErrors() {
 		return Module{}, ErrUnreadable
 	}
-	var out Module
+	out := Module{Unread: unread}
 	for _, v := range m.Variables {
-		out.Variables = append(out.Variables, Variable{Name: v.Name, Type: v.Type, Sensitive: v.Sensitive, Required: v.Required})
+		out.Variables = append(out.Variables, Variable{Name: v.Name, Sensitive: v.Sensitive, Required: v.Required})
 	}
 	add := func(mode string, rs map[string]*tfconfig.Resource) {
 		for _, r := range rs {
