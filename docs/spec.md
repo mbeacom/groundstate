@@ -25,6 +25,7 @@
 
 - Source: HCP Terraform and Terraform Enterprise (online), or **repos only** (offline).
 - Target: `azurerm` backend, Entra workload identity federation, Key Vault, GitHub Actions or Azure DevOps pipelines.
+- Engine: **Terraform and OpenTofu**, both first-class, pinned per workspace ([ADR-0006](adr/0006-support-terraform-and-opentofu.md)).
 - State: move (copy exists) or reconstruct (no copy).
 - Config rewrite: `cloud {}` / `backend "remote"` → `backend "azurerm"`, with PRs opened.
 - Verification: zero-diff plan gate plus an evidence pack.
@@ -45,6 +46,9 @@ apiVersion: groundstate.dev/v1alpha1
 kind: Migration
 metadata:
   name: fsi-platform
+engine:                # default for every workspace (ADR-0006)
+  name: terraform      # terraform | tofu
+  version: 1.13.3      # exact pin; groundstate runs only this binary version
 source:
   type: hcp            # hcp | tfe | offline
   organization: contoso
@@ -64,6 +68,7 @@ workspaces:
     repo: github.com/contoso/payments-core
     path: infra/prod
     strategy: move     # move | reconstruct | defer
+    engine: {name: tofu, version: 1.13.11}   # optional per-workspace override
     stateSource: backup://backups/payments-core-prod.tfstate
     container: payments-core
     key: prod.terraform.tfstate
@@ -125,6 +130,12 @@ The manifest schema is versioned. Generate a JSON Schema from Go types for edito
 - Locally, commands take an advisory lock file next to the manifest.
 - Commands rewrite only the `status` subtree of the workspaces they touch, so concurrent runs on *different* workspaces produce mergeable diffs.
 
+**Engines.** Every command that runs a binary resolves `engine` (the workspace value, falling back to the top-level one) and refuses to run if the binary on hand doesn't report exactly that version.
+- Generated backend blocks contain only arguments both engines accept (`storage_account_name`, `container_name`, `key`, `use_azuread_auth`, optionally `resource_group_name`).
+- OIDC and Azure DevOps settings go in `ARM_*` env vars, because the argument names differ: Terraform's `ado_pipeline_service_connection_id` vs OpenTofu's `ado_service_connection_id`, while both read `ARM_ADO_PIPELINE_SERVICE_CONNECTION_ID`.
+- OpenTofu state encryption is configured only through the operator's environment (`TF_ENCRYPTION`) or the workspace's own `encryption` block. The manifest never holds key material. Encrypted state that can't be read → `blocked` with reason `state encrypted; supply TF_ENCRYPTION`.
+- Changing engines is never a side effect of `move`; it's an explicit step after `verified`.
+
 **Validation.** Unknown fields are an error under `v1alpha1`. That's strict on purpose, so typos never pass silently.
 
 ## 4. Commands
@@ -137,7 +148,7 @@ All commands support `--manifest`, `--dry-run`, `--output json|table`, and `--wo
 | `plan` | manifest | manifest (strategy, container/key, scope defaults), human report | Picks `move` when a state source exists, otherwise `reconstruct`. |
 | `target` | manifest | Azure resources; pipeline files; federated credentials | Emits Terraform/Bicep for the backend rather than calling ARM directly by default (`--apply` to provision). |
 | `move` | state source | target blob | Validates lineage/serial/version per §4.2; refuses to overwrite a newer serial without `--force`. |
-| `reconstruct` | Azure (ARG/aztfexport) + repo config | `imports.tf` per workspace | Generates import blocks mapped to existing config addresses; never writes resource config. |
+| `reconstruct` | Azure (Resource Graph + aztft type mapping) + repo config | `imports.tf` per workspace | Generates import blocks mapped to existing config addresses; never writes resource config. |
 | `rewrite` | repo | branch + PR | HCL rewrite preserving comments/formatting. |
 | `verify` | target | evidence pack | Runs `init -reconfigure`, `plan -out`, and `show -json`; classifies per §4.1. Zero changes are required to reach `verified`. |
 | `report` | manifest + evidence | Markdown/HTML exit-plan report | Built for a risk reviewer. |
@@ -154,6 +165,8 @@ These restate [ADR-0004](adr/0004-safety-invariants.md), which governs if the tw
 6. Every mutating step is idempotent and records its result before moving on ([ADR-0003](adr/0003-manifest-driven-workflow.md)).
 
 ### 4.1 `verify` contract
+
+In §4.1 and §4.2, `terraform` means the workspace's resolved engine binary (`terraform` or `tofu`, §3.1). Both produce the same plan-JSON and state formats. The behaviours observed here were measured on Terraform 1.13.3; re-checking them on OpenTofu is an M1 action item (ADR-0006).
 
 **Classification.** Never use `terraform plan -detailed-exitcode` to decide success. An import-only plan exits `2`, exactly like a plan with real changes (observed on Terraform 1.13.3 locally; the exit code doesn't depend on the backend). Instead:
 
@@ -200,7 +213,10 @@ These restate [ADR-0004](adr/0004-safety-invariants.md), which governs if the tw
 - If both 2 and 3 apply, the code is `2`.
 - `--output json` prints one result object per workspace: `name`, `phase`, `classification`, `blocking[]` (addresses only), `evidence`.
 
-**Evidence.** Evidence files live under `evidence/`, which is gitignored (`.gitignore`, `SECURITY.md`); only their paths go in the manifest. Each run writes `evidence/<workspace>/<UTC timestamp>.json` containing:
+**Evidence.** Evidence files live under `evidence/`, which is gitignored (`.gitignore`, `SECURITY.md`); only their paths go in the manifest.
+- For the durable copy a risk reviewer needs, `report` (M4) uploads the redacted pack to an `evidence` container in the platform's own storage account.
+- That container has a time-based immutability (WORM) policy, so evidence can't be altered after the fact. It's a plain Azure primitive, per ADR-0005.
+- CI artifacts are a convenience copy only; their retention is too short for audit. Each run writes `evidence/<workspace>/<UTC timestamp>.json` containing:
 - Terraform version
 - provider lock hashes
 - commit SHA
@@ -247,7 +263,7 @@ After a push, `move` re-pulls the state and checks the following before recordin
 ## 5. Reconstruct algorithm (v1)
 
 1. Parse the workspace config (`terraform-config-inspect` or HCL directly) into the expected resource addresses and types, expanding `count`/`for_each` where the keys are statically known.
-2. Enumerate live resources in scope with Azure Resource Graph, then use aztfexport's resource→type mapping. The mapping isn't 1:1: one Azure ID can yield several Terraform types (a storage account maps to `azurerm_storage_account` plus `…_queue_properties` and `…_table_properties`), so the matcher works on (ID, type) pairs.
+2. Enumerate live resources in scope with Azure Resource Graph, then map each ID to candidate `azurerm` types with the `magodo/aztft` library ([ADR-0007](adr/0007-azure-type-mapping-via-aztft.md)); aztfexport is not used at runtime. The mapping isn't 1:1: one Azure ID can yield several Terraform types (a storage account maps to `azurerm_storage_account` plus `…_queue_properties` and `…_table_properties`), so the matcher works on (ID, type) pairs.
 3. Match expected addresses to live IDs:
    - exact name match on the `name` attribute when it's a literal
    - tag hints (`groundstate:address`, or common tag conventions)
@@ -277,7 +293,7 @@ The matcher is the core IP. It needs a strong fixture-based test corpus.
   testdata/
   ```
 
-- **Key dependencies:** `hashicorp/go-tfe`, `hashicorp/hcl/v2` (`hclwrite`), `hashicorp/terraform-exec`, `hashicorp/terraform-config-inspect`, `Azure/aztfexport` (library or subprocess, TBD), Azure SDK for Go, `spf13/cobra`, `google/go-github`.
+- **Key dependencies:** `hashicorp/go-tfe`, `hashicorp/hcl/v2` (`hclwrite`), `hashicorp/terraform-exec`, `hashicorp/terraform-config-inspect`, `magodo/aztft` (ID→type mapping, ADR-0007), `opentofu`/`terraform` binaries via `terraform-exec` (ADR-0006), Azure SDK for Go, `spf13/cobra`, `google/go-github`.
 - **Distribution:** goreleaser → GitHub Releases, Homebrew tap, winget; signed checksums; SBOM.
 
 ## 7. Testing strategy
@@ -301,9 +317,7 @@ The matcher is the core IP. It needs a strong fixture-based test corpus.
 ## 9. Open questions
 
 - Microsoft outside-activity / OSS policy: personal repo vs. Microsoft-sanctioned asset?
-- aztfexport as a library vs. a subprocess (API stability, license, binary size).
 - Private module registry: out of scope, or a simple "mirror to a Git tag / Azure Artifacts" helper?
-- OpenTofu support (state encryption, `tofu` binary) — cheap to add early?
 - Multi-cloud workspaces (AWS/GCP resources alongside Azure) — report only?
 - ADR-0004 invariant 3 lists `update`/`replace`/`delete`. §4.1 also blocks `create` and `forget`. Confirm the allowlist reading, or amend through a superseding ADR.
 - `target --apply` (M2) provisions backend resources. Is that inside invariant 2's "only `apply` an import-only plan"? Proposed reading: invariant 2 governs the *migrated workspaces'* state. Bootstrapping the backend is a separate, explicitly flagged operation with its own state.
