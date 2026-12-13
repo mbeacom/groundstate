@@ -76,6 +76,8 @@ Assume anything HCP Terraform held may be exposed.
     --identity-name <uami-name> --resource-group <rg> --name <fic-name>
   ```
 
+  The commands above need the app or identity name up front. To find them all at once, `groundstate secrets entra --manifest groundstate.yaml` lists every app registration and user-assigned identity (in the target subscription) with an HCP/TFE trust, maps subjects to workspaces, and lists those apps' secret and certificate key IDs. It is read-only and never prints secret material. Use its output to drive the `list`/`delete` commands here.
+
   Sandbox-checked. The issuer filter returned only the HCP credential and excluded a GitHub Actions credential on the same app. Delete by FIC *name* works for both app registrations and UAMIs. The UAMI delete prompts for confirmation unless `--yes` is passed.
 
   Sources:

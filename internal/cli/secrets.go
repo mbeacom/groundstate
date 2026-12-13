@@ -51,7 +51,7 @@ func newSecretsCmd(g *globals) *cobra.Command {
 	f := inv.Flags()
 	f.StringArrayVar(&o.workspaces, "workspace", nil, "workspace to inventory (repeatable; required)")
 	f.StringVar(&o.checkout, "checkout", "", "local clone of the workspaces' repo (required)")
-	cmd.AddCommand(inv)
+	cmd.AddCommand(inv, newSecretsEntraCmd(g))
 	return cmd
 }
 
