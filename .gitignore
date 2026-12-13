@@ -10,6 +10,8 @@ crash.log
 # groundstate outputs (may contain resource IDs and redacted secrets)
 evidence/
 .groundstate/
+# ...but not the Go package that writes them (source code only).
+!internal/evidence/
 
 # Go
 /bin/
