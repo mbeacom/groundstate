@@ -4,7 +4,10 @@
 
 **Outcome:** each workspace runs from an `azurerm` backend you own, through a pipeline you own, authenticated with federated identity, and reaches a zero-diff `terraform plan` before anyone applies.
 
-> Status: draft v0.1. Every command below must be validated in a throwaway subscription before publishing. Items marked **VERIFY** are unconfirmed.
+> Status: draft v0.2. Every command below must be validated in a throwaway subscription before publishing.
+>
+> - **VERIFY** means unconfirmed. The text describes what still has to be checked in a live sandbox.
+> - **Doc-checked** means the command matches current official documentation (source and date given) but hasn't yet been run in a sandbox. Per `AGENTS.md`, only a sandbox run removes the marker.
 
 ---
 
@@ -24,7 +27,7 @@ Places a state copy may exist:
 | --- | --- |
 | Prior `terraform state pull` backups | Best case. Check lineage/serial. |
 | CI artifacts / logs | Some pipelines archive plan/state JSON. |
-| HYOK (hold-your-own-key) users | Encrypted state may be recoverable with your KMS key. **VERIFY** retrieval path. |
+| HYOK (hold-your-own-key) users | **Don't count on it during an outage.** HCP Terraform stores both the encrypted data key (DEK) and the encrypted state. Decrypted state is only downloadable through the HCP Terraform API or CLI, via your HCP agent and KMS. Your KMS key alone doesn't recover state. Doc-checked: [HYOK concepts](https://developer.hashicorp.com/terraform/cloud-docs/hold-your-own-key/concepts), 2026-12-13. |
 | Vendor support | Reports exist of HashiCorp/IBM support sending state on request. Unconfirmed in the bulletin; do not plan around it. |
 | `.terraform/` on laptops | With a `cloud` block this holds no state. Do not count on it. |
 
@@ -49,13 +52,36 @@ Assume anything HCP Terraform held may be exposed.
 
 ### Trust relationships pointing at HCP Terraform (Azure-specific)
 
-- Entra **federated identity credentials** with issuer `https://app.terraform.io` (HCP dynamic provider credentials) → list and disable until service and trust are re-established.
+- Entra **federated identity credentials** (FICs) trusting HCP dynamic provider credentials → list, export, and **delete** them until service and trust are re-established.
+  - The issuer is `https://app.terraform.io` (no trailing slash) for HCP Terraform. For Terraform Enterprise it's your TFE hostname.
+  - Subjects look like `organization:<org>:project:<project>:workspace:<ws>:run_phase:plan|apply`.
+  - FICs have no disabled state; the CLI offers only create, list, show, update and delete. Save the JSON first so you can recreate them exactly.
 
   ```sh
-  # per app registration / managed identity — VERIFY exact az syntax
+  # App registrations (--id accepts appId, identifierUri, or object id)
   az ad app federated-credential list --id <appId> \
-    --query "[?issuer=='https://app.terraform.io']"
+    --query "[?issuer=='https://app.terraform.io']" -o json > fic-<appId>.json
+  az ad app federated-credential delete --id <appId> \
+    --federated-credential-id <fic-name-or-id>
+
+  # User-assigned managed identities use a different command group
+  az identity federated-credential list \
+    --identity-name <uami-name> --resource-group <rg> \
+    --query "[?issuer=='https://app.terraform.io']" -o json > fic-<uami-name>.json
+  az identity federated-credential delete \
+    --identity-name <uami-name> --resource-group <rg> --name <fic-name>
   ```
+
+  Doc-checked, 2026-12-13, against:
+  - [az ad app federated-credential](https://learn.microsoft.com/cli/azure/ad/app/federated-credential)
+  - [Configure a user-assigned managed identity to trust an external IdP](https://learn.microsoft.com/entra/workload-id/workload-identity-federation-create-trust-user-assigned-managed-identity)
+  - [HCP Terraform: Azure dynamic credentials](https://developer.hashicorp.com/terraform/cloud-docs/workspaces/dynamic-provider-credentials/azure-configuration)
+
+  **VERIFY** in a sandbox:
+  - the JMESPath filter against real output (field `issuer`)
+  - that `--federated-credential-id` accepts the FIC *name*
+
+  To find every app that trusts HCP, loop over `az ad app list --all --query "[].appId" -o tsv`.
 
 - RBAC assignments for those identities → review scope; least-privilege on re-enable.
 
@@ -90,13 +116,23 @@ terraform {
     storage_account_name = "sttfstateprod001"
     container_name       = "payments-core"
     key                  = "prod.terraform.tfstate"
-    use_azuread_auth     = true
-    use_oidc             = true # in CI
+    use_azuread_auth     = true # Entra ID data-plane auth; no storage account keys
   }
 }
 ```
 
-State locking uses native blob leases — no extra table/DB needed.
+Authentication notes. Doc-checked, 2026-12-13, against the [azurerm backend docs](https://developer.hashicorp.com/terraform/language/backend/azurerm) and [Learn: Terraform state with azd](https://learn.microsoft.com/azure/developer/azure-developer-cli/use-terraform-for-azd#enable-remote-state):
+
+- `use_azuread_auth = true` (env `ARM_USE_AZUREAD`) is what selects Entra ID auth to blob storage. OIDC on its own doesn't select it. Without it, the backend may try to fetch an account key, which fails once `allowSharedKeyAccess = false`.
+- **Don't commit `use_oidc = true`**, because it would also apply on laptops. Set it in CI only:
+  - `ARM_USE_OIDC=true`
+  - `ARM_CLIENT_ID=<app or UAMI client id>`
+  - `ARM_TENANT_ID=<tenant id>`
+  - GitHub Actions supplies the token request URL and token automatically. On Azure DevOps, also set `ARM_ADO_PIPELINE_SERVICE_CONNECTION_ID`. The backend docs also show the name `oidc_azure_service_connection_id` for this option; **VERIFY** which name your Terraform version accepts.
+- Locally, `use_cli` / `az login` works with the same block.
+- Required role: **Storage Blob Data Contributor** on the container. `subscription_id` and a `Reader` role on the account are only needed if you set `lookup_blob_endpoint = true` (Azure DNS zone endpoints).
+
+State locking uses the storage account's native blob capabilities (a blob lease), so no extra table or DB is needed. [Learn: state locking](https://learn.microsoft.com/azure/developer/terraform/store-state-in-azure-storage#4-understand-state-locking).
 
 Bootstrap the backend itself with a small separate Terraform root (local state, committed encrypted or stored as an artifact) or Bicep. Don't make the backend depend on the thing it backs.
 
@@ -117,6 +153,8 @@ terraform plan -detailed-exitcode   # exit 0 == no changes
 Notes:
 
 - Use `-reconfigure`, not `-migrate-state`. Terraform cannot migrate directly out of a `cloud` block, and the source is unreachable anyway.
+- `terraform state push` refuses if the destination's lineage differs, or if the destination's serial is higher than the backup's. It also refuses an equal serial with different content (observed on Terraform 1.13.3 with a local backend). `-force` disables these checks and overwrites the destination. **Never use `-force` here.** A refusal means the target already holds other or newer state, so stop and investigate. [Terraform: state push](https://developer.hashicorp.com/terraform/cli/commands/state/push).
+- The backup's `terraform_version` must be ≤ the Terraform CLI you're running.
 - If the backup is stale, the plan shows drift (real changes made after the backup). Reconcile each diff deliberately: update config, `import`, or `state rm`. Never blanket-apply.
 
 ## 3B. Reconstruct — no state
@@ -126,12 +164,18 @@ Goal: rebuild state that maps **your existing config's addresses** to live Azure
 1. **Discover live resources** in scope (resource group, tag, or subscription):
 
    ```sh
-   # aztfexport in mapping-only mode — VERIFY flags for your version
-   aztfexport resource-group rg-payments-prod \
-     --non-interactive --generate-mapping-file
+   # aztfexport mapping-only mode. Flags must come BEFORE the scope argument.
+   out="$(mktemp -d)"   # aztfexport refuses a non-empty output dir in non-interactive mode
+   aztfexport resource-group --non-interactive --generate-mapping-file \
+     --output-dir "$out" rg-payments-prod
+   # → "$out/aztfexportResourceMapping.json"
    ```
 
-   This yields resource IDs and suggested Terraform types/addresses without writing config into your repo.
+   - This writes only `aztfexportResourceMapping.json`: per resource, the Azure `resource_id`, the suggested `resource_type`, and a `resource_name`. It imports nothing and doesn't touch your repo.
+   - Flags placed after the resource group name are not parsed as flags (aztfexport uses urfave/cli v2).
+   - `--generate-mapping-file` (`-g`) requires `--non-interactive` (`-n`).
+
+   Doc-checked, 2026-12-13, against [Learn: customized resource selection](https://learn.microsoft.com/azure/developer/terraform/azure-export-for-terraform/select-custom-resources#using-a-mapping-file) and aztfexport v0.21.0 source (`main.go`, `command_before_func.go`).
 
 2. **Write import blocks** aligned to your config (Terraform ≥ 1.5):
 
@@ -142,7 +186,24 @@ Goal: rebuild state that maps **your existing config's addresses** to live Azure
    }
    ```
 
-   Handle `count`/`for_each` explicitly (`to = azurerm_subnet.this["app"]`). Newer aztfexport versions can emit import blocks directly (**VERIFY** `--generate-import-block`), but addresses still need remapping to your modules.
+   Handle `count`/`for_each` explicitly (`to = azurerm_subnet.this["app"]`).
+
+   aztfexport v0.13 and later, with Terraform 1.5 and later, can draft the import blocks for you. `--generate-import-block` writes an `import.tf` alongside the mapping file.
+
+   ```sh
+   out="$(mktemp -d)"
+   aztfexport resource-group --non-interactive --hcl-only --generate-import-block \
+     --output-dir "$out" rg-payments-prod
+   ```
+
+   - Run it into an empty scratch directory, never your repo. It also writes generated `.tf` config, which you discard.
+   - Copy only the `id` values into your own import blocks, with `to` remapped to your module addresses.
+   - Doc-checked, 2026-12-13, against [Learn: using Terraform import blocks](https://learn.microsoft.com/azure/developer/terraform/azure-export-for-terraform/select-custom-resources#using-terraform-import-blocks).
+   - **VERIFY** in a sandbox:
+     - that `--hcl-only` combined with `--generate-import-block` writes `import.tf` and creates no state file
+     - which aztfexport version you've pinned
+
+   The docs don't say whether `--generate-import-block` without `--hcl-only` also imports into state.
 
 3. **Plan, don't apply:**
 
@@ -151,7 +212,15 @@ Goal: rebuild state that maps **your existing config's addresses** to live Azure
    terraform plan -out=reconstruct.tfplan
    ```
 
-   Iterate until the plan shows **only imports and no changes**. Treat every `update`, and especially every `replace`/`destroy`, as a mapping bug or real drift to investigate.
+   Iterate until the plan shows **only imports and no changes** (`Plan: N to import, 0 to add, 0 to change, 0 to destroy.`). Treat every `update`, and especially every `replace`/`destroy`, as a mapping bug or real drift to investigate. Imports can carry an `update` too ("import and update"), and that counts as a change.
+
+   Don't use `-detailed-exitcode` as the gate here: an import-only plan returns **2**, the same as a plan with changes (observed on Terraform 1.13.3). Check the plan JSON instead:
+
+   ```sh
+   terraform show -json reconstruct.tfplan \
+     | jq '[(.resource_changes // [])[] | select(.change.actions != ["no-op"] and .change.actions != ["read"])] | length'
+   # must print 0
+   ```
 
 4. **Apply the import-only plan** to write state, then confirm with `terraform plan -detailed-exitcode` → 0.
 
@@ -195,8 +264,8 @@ Per workspace, done means:
 - Pull authoritative state for reconstructed workspaces and compare resource sets:
 
   ```sh
-  terraform show -json hcp.tfstate   | jq '[.values..resources?[]?.address] | sort' > a
-  terraform show -json azure.tfstate | jq '[.values..resources?[]?.address] | sort' > b
+  terraform show -json hcp.tfstate   | jq '[.values | .. | .resources? // empty | .[].address] | sort' > a
+  terraform show -json azure.tfstate | jq '[.values | .. | .resources? // empty | .[].address] | sort' > b
   diff a b
   ```
 
@@ -205,6 +274,6 @@ Per workspace, done means:
 
 ## Open questions
 
-- HYOK state recovery path — documented anywhere?
-- Exact aztfexport flags for mapping-only + import-block output in current release
-- Does HCP's restoration change the federated-credential issuer or audience?
+- HYOK: can the encrypted state artifacts and the encrypted DEK be retrieved at all while HCP Terraform is unavailable? The docs describe only the HCP API/CLI download path. Ask HashiCorp; this can't be tested in a sandbox.
+- aztfexport: does `--generate-import-block` without `--hcl-only` also import into state? (Sandbox check; the mapping-only flags are now doc-checked in §3B.)
+- Does HCP's restoration change the federated-credential issuer or audience? Today the documented values are issuer `https://app.terraform.io` and default audience `api://AzureADTokenExchange`.
