@@ -154,6 +154,7 @@ All commands support `--manifest`, `--dry-run`, `--output json|table`, and `--wo
 | `rewrite` | repo | working-tree edit (M1); branch + PR later | `rewrite --workspace <name> --checkout <clone>`: HCL rewrite preserving comments/formatting, per §4.3. |
 | `verify` | target | evidence pack | `verify run --workspace <name> --checkout <clone>` runs `init -reconfigure`, `plan -out`, and `show -json` in `<clone>/<path>`; classifies per §4.1. Zero changes are required to reach `verified`. `verify classify <plan.json>` classifies offline and changes nothing. |
 | `secrets inventory` | repo config, tfvars, state source | evidence only | Names-only inventory and rotation report, per §4.5 (ADR-0008, proposed). |
+| `secrets entra` | Microsoft Graph, ARM (read-only) | evidence only | Federated credentials trusting HCP/TFE, and those apps' credentials, per §4.6. |
 | `report` | manifest + evidence | Markdown/HTML exit-plan report | Built for a risk reviewer. |
 
 ### Safety invariants
@@ -389,6 +390,27 @@ The report is marked **incomplete** when:
 A directory with no `*.tf` files, or one that doesn't parse, is refused. Variable type expressions aren't kept, because `optional(T, default)` embeds values. Rotation steps describe the action, not exact `az` commands, which are not yet doc-checked.
 
 Tests feed a marker through every source and assert it reaches no report, table, JSON or evidence. No act-mode: groundstate doesn't rotate, delete credentials or write to Key Vault (ADR-0008 §3).
+
+### 4.6 `secrets entra` (ADR-0008 item 3, proposed)
+
+`secrets entra [--issuer <url>]... [--client-id <id>]... [--subscription <id>]... [--no-managed-identities]` finds, **read-only**, the Entra trust an HCP incident exposes:
+- every federated identity credential whose issuer is `https://app.terraform.io`, the manifest's TFE `source.hostname`, or a given `--issuer`
+  - on app registrations: one paged Microsoft Graph `GET /applications?$expand=federatedIdentityCredentials`
+  - on user-assigned managed identities in each `--subscription` (default: only the manifest's target subscription, so pass every subscription your workloads use): `armmsi`
+- any credential whose subject has HCP's shape (`organization:…:project:…:workspace:…:run_phase:…`) whatever its issuer, marked `subject-shape`. This catches other HCP regions and TFE hosts the manifest doesn't name; HashiCorp's own examples build the issuer from `https://${tfc_hostname}`.
+- HCP subjects (`organization:…:workspace:<w>:run_phase:…`) mapped back to manifest workspaces
+- the password and certificate credentials of those apps and of each `--client-id` (apps HCP used by secret), as key ID, name and expiry only
+
+The report always lists what was **scanned** (app count, each subscription's identity count) and what is **incomplete**. A failing source (Graph 403, one subscription, one identity's credentials) is recorded and the rest is still reported. Only a total failure is an error, so an empty result is never mistaken for a clean tenant.
+
+Graph's `passwordCredentials.hint` (the first three characters of a secret), `secretText` and `keyCredentials.key` are never decoded. `nextLink`s are followed only on the Graph host. Error bodies are not quoted. Auth is `DefaultAzureCredential`, and Graph needs directory read access. Evidence goes to `evidence/_tenant/<ts>-entra.json`. Nothing is deleted or rotated: each item carries the action for a human.
+
+Sandbox-checked 2026-12-13, with an app registration (`app.terraform.io` trust and a dummy secret) and a user-assigned identity (`app.terraform.io` trust):
+- both trusts were found and mapped to their workspace
+- the secret was listed by key ID
+- the live 3-character hint appeared nowhere in the output or evidence
+- paging with `$top=1` across three apps returned the same set as the default page size, so real `nextLink`s pass the same-host check
+- everything was deleted afterwards
 
 ## 5. Reconstruct algorithm (v1)
 
