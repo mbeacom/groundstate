@@ -168,7 +168,16 @@ These restate [ADR-0004](adr/0004-safety-invariants.md), which governs if the tw
 
 ### 4.1 `verify` contract
 
-In §4.1 and §4.2, `terraform` means the workspace's resolved engine binary (`terraform` or `tofu`, §3.1). Both produce the same plan-JSON and state formats. The behaviours observed here were measured on Terraform 1.13.3; re-checking them on OpenTofu is an M1 action item (ADR-0006).
+In §4.1 and §4.2, `terraform` means the workspace's resolved engine binary (`terraform` or `tofu`, §3.1). Both produce the same plan-JSON and state formats. The behaviours here were measured on Terraform 1.13.3 and re-checked on OpenTofu 1.13.11 (2026-12-13). The checks covered:
+- an import-only plan exits `2` with `["no-op"]` plus `importing`
+- on azurerm, the first `init` creates an empty state
+- `move` into it, then an idempotent re-run
+- `verify run` reaching `verified`
+- drift failing
+- a newer target blocking `move`
+- the engine's own `state push` refusals
+
+The one difference: OpenTofu bumps the serial on push on the local backend too.
 
 **Classification.** Never use `terraform plan -detailed-exitcode` to decide success. An import-only plan exits `2`, exactly like a plan with real changes (observed on Terraform 1.13.3 locally; the exit code doesn't depend on the backend). Instead:
 

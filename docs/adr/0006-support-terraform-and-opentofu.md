@@ -86,5 +86,6 @@ We will support **Terraform and OpenTofu** as first-class engines in v1:
 
 ## Action items
 
-1. [ ] M1: run the playbook's local experiments (import-only exit code, `state push` refusals, backend-only push) against `tofu` too.
-2. [ ] M1: confirm `terraform-exec` drives `tofu` for `init`/`plan`/`show`/`state push`.
+1. [x] M1: run the playbook's local experiments (import-only exit code, `state push` refusals, backend-only push) against `tofu` too. Done 2026-12-13 with OpenTofu 1.13.11, locally and on an azurerm sandbox (since deleted). Behaviour matches Terraform 1.13.3, except that OpenTofu bumps the serial on push on the local backend too.
+2. [x] M1: confirm `terraform-exec` drives `tofu` for `init`/`plan`/`show`/`state push`. CI's `engine` matrix runs these on both engines; `move` and `verify run` were also run end to end against azurerm with `tofu`.
+3. [ ] Still open: OpenTofu state encryption (`TF_ENCRYPTION`) handling, and the ADO service-connection argument, are only doc-checked.
