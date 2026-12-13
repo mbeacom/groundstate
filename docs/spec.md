@@ -77,6 +77,7 @@ workspaces:
     status:
       phase: verified  # see §3.1 for the phase graph
       reason: ""       # required when phase is failed or blocked
+      lastGoodPhase: ""  # required when phase is failed or blocked; a retry resumes here
       updatedAt: 2026-12-14T15:02:11Z
       plan:
         classification: clean       # clean | import-only | dirty (see §4.1)
@@ -103,7 +104,7 @@ The manifest schema is versioned. Generate a JSON Schema from Go types for edito
 | `defer` | `discovered` → `planned` (terminal until the strategy changes) |
 
 - Any phase can go to `failed` (a gate tripped or a command errored) or `blocked` (needs a human, for example an ambiguous match or a `move` refusal). Both require a non-empty `status.reason`.
-- Re-running the command that failed retries from the last good phase. Only a strategy change resets `phase` to `planned`.
+- Re-running the command that failed retries from `status.lastGoodPhase`: it may re-enter that phase or the one after it, never skip ahead. Only a strategy change resets `phase` to `planned`.
 - In M1, `target` runs in check-only mode: it confirms the container exists and the identity can read it, then records `targeted`. Provisioning (`target --apply`) comes in M2.
 
 **`stateSource` schemes.**
@@ -177,10 +178,10 @@ In §4.1 and §4.2, `terraform` means the workspace's resolved engine binary (`t
    | --- | --- |
    | `["no-op"]` without `change.importing` | unchanged |
    | `["no-op"]` with `change.importing` | import |
-   | `["read"]` (data sources) | allowed |
+   | `["read"]` on a data source (`mode: data`) | allowed |
    | anything else, including `create`, `update`, `delete`, `["delete","create"]`, `["create","delete"]`, `forget`, and any future action | **blocking** |
 
-   An import whose `actions` is `["update"]` is blocking.
+   An import whose `actions` is `["update"]` is blocking. So is `["read"]` on a managed resource, an empty `actions` list, and a plan Terraform marks incomplete (`complete: false`, from `-target` or deferred changes) or that has `deferred_changes`.
 3. The workspace classification:
 
    | Plan contents | Classification |
@@ -211,6 +212,7 @@ In §4.1 and §4.2, `terraform` means the workspace's resolved engine binary (`t
 | `3` | No workspace `failed`, but at least one ended `blocked` |
 
 - If both 2 and 3 apply, the code is `2`.
+- If no workspace was selected, the code is `1`: a gate that checked nothing must not report success.
 - `--output json` prints one result object per workspace: `name`, `phase`, `classification`, `blocking[]` (addresses only), `evidence`.
 
 **Evidence.** Evidence files live under `evidence/`, which is gitignored (`.gitignore`, `SECURITY.md`); only their paths go in the manifest.
