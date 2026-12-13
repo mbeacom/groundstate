@@ -25,6 +25,7 @@
 
 - Source: HCP Terraform and Terraform Enterprise (online), or **repos only** (offline).
 - Target: `azurerm` backend, Entra workload identity federation, Key Vault, GitHub Actions or Azure DevOps pipelines.
+- Engine: **Terraform and OpenTofu**, both first-class, pinned per workspace ([ADR-0006](adr/0006-support-terraform-and-opentofu.md)).
 - State: move (copy exists) or reconstruct (no copy).
 - Config rewrite: `cloud {}` / `backend "remote"` → `backend "azurerm"`, with PRs opened.
 - Verification: zero-diff plan gate plus an evidence pack.
@@ -45,6 +46,9 @@ apiVersion: groundstate.dev/v1alpha1
 kind: Migration
 metadata:
   name: fsi-platform
+engine:                # default for every workspace (ADR-0006)
+  name: terraform      # terraform | tofu
+  version: 1.13.3      # exact pin; groundstate runs only this binary version
 source:
   type: hcp            # hcp | tfe | offline
   organization: contoso
@@ -55,20 +59,29 @@ target:
     resourceGroup: rg-tfstate-prod
     storageAccount: sttfstateprod001
   pipeline: github-actions   # github-actions | azure-devops
-  identity: federated
+  identity:
+    type: federated            # federated only in v1
+    tenantId: 00000000-0000-0000-0000-000000000000
+    clientId: 00000000-0000-0000-0000-000000000000   # app registration or UAMI; IDs only, never secrets
 workspaces:
   - name: payments-core-prod
     repo: github.com/contoso/payments-core
     path: infra/prod
     strategy: move     # move | reconstruct | defer
+    engine: {name: tofu, version: 1.13.11}   # optional per-workspace override
     stateSource: backup://backups/payments-core-prod.tfstate
     container: payments-core
     key: prod.terraform.tfstate
     scope:             # used by reconstruct only
       resourceGroups: [rg-payments-prod]
     status:
-      phase: verified  # discovered | planned | targeted | moved | rewritten | verified | failed
-      lastPlanExitCode: 0
+      phase: verified  # see §3.1 for the phase graph
+      reason: ""       # required when phase is failed or blocked
+      updatedAt: 2026-12-14T15:02:11Z
+      plan:
+        classification: clean       # clean | import-only | dirty (see §4.1)
+        imports: 0
+        blocking: 0                 # count of non-allowlisted resource_changes
       evidence: evidence/payments-core-prod/2026-12-14T15-02Z.json
 unsupported:
   - workspace: payments-core-prod
@@ -79,6 +92,52 @@ unsupported:
 
 The manifest schema is versioned. Generate a JSON Schema from Go types for editor validation.
 
+### 3.1 Manifest rules (M1)
+
+**Phases.** `status.phase` moves forward only along the graph for its strategy:
+
+| Strategy | Phase sequence |
+| --- | --- |
+| `move` | `discovered` → `planned` → `targeted` → `moved` → `rewritten` → `verified` |
+| `reconstruct` | `discovered` → `planned` → `targeted` → `reconstructed` → `rewritten` → `verified` |
+| `defer` | `discovered` → `planned` (terminal until the strategy changes) |
+
+- Any phase can go to `failed` (a gate tripped or a command errored) or `blocked` (needs a human, for example an ambiguous match or a `move` refusal). Both require a non-empty `status.reason`.
+- Re-running the command that failed retries from the last good phase. Only a strategy change resets `phase` to `planned`.
+- In M1, `target` runs in check-only mode: it confirms the container exists and the identity can read it, then records `targeted`. Provisioning (`target --apply`) comes in M2.
+
+**`stateSource` schemes.**
+
+| Scheme | Meaning |
+| --- | --- |
+| `backup://<path>` | Path relative to the manifest file |
+| `file://<absolute path>` | Absolute local path |
+| `hcp://<org>/<workspace>` | Pull current state through the HCP/TFE API; needs `source.type` `hcp` or `tfe` |
+
+- Empty or absent means no copy exists, so `plan` selects `reconstruct`.
+- Anything else is a validation error. State files themselves are never committed (see `.gitignore`).
+
+**Source types.**
+
+| `source.type` | Requires | Forbids |
+| --- | --- | --- |
+| `hcp` | `organization`; `hostname` defaults to `app.terraform.io` | — |
+| `tfe` | `organization` and `hostname` | — |
+| `offline` | nothing | `hcp://` state sources |
+
+**Writers.** At most one process mutates a given workspace's entry at a time.
+- In CI this is enforced with `concurrency: groundstate-<workspace>` (Actions) or an exclusive lock (ADO).
+- Locally, commands take an advisory lock file next to the manifest.
+- Commands rewrite only the `status` subtree of the workspaces they touch, so concurrent runs on *different* workspaces produce mergeable diffs.
+
+**Engines.** Every command that runs a binary resolves `engine` (the workspace value, falling back to the top-level one) and refuses to run if the binary on hand doesn't report exactly that version.
+- Generated backend blocks contain only arguments both engines accept (`storage_account_name`, `container_name`, `key`, `use_azuread_auth`, optionally `resource_group_name`).
+- OIDC and Azure DevOps settings go in `ARM_*` env vars, because the argument names differ: Terraform's `ado_pipeline_service_connection_id` vs OpenTofu's `ado_service_connection_id`, while both read `ARM_ADO_PIPELINE_SERVICE_CONNECTION_ID`.
+- OpenTofu state encryption is configured only through the operator's environment (`TF_ENCRYPTION`) or the workspace's own `encryption` block. The manifest never holds key material. Encrypted state that can't be read → `blocked` with reason `state encrypted; supply TF_ENCRYPTION`.
+- Changing engines is never a side effect of `move`; it's an explicit step after `verified`.
+
+**Validation.** Unknown fields are an error under `v1alpha1`. That's strict on purpose, so typos never pass silently.
+
 ## 4. Commands
 
 All commands support `--manifest`, `--dry-run`, `--output json|table`, and `--workspace` (filter, repeatable).
@@ -88,24 +147,123 @@ All commands support `--manifest`, `--dry-run`, `--output json|table`, and `--wo
 | `discover` | TFC API *or* repos | manifest (workspaces, vars metadata, varsets, VCS links, run triggers, policies) | Offline mode scans repos for `cloud`/`remote` blocks. Never reads sensitive values. |
 | `plan` | manifest | manifest (strategy, container/key, scope defaults), human report | Picks `move` when a state source exists, otherwise `reconstruct`. |
 | `target` | manifest | Azure resources; pipeline files; federated credentials | Emits Terraform/Bicep for the backend rather than calling ARM directly by default (`--apply` to provision). |
-| `move` | state source | target blob | Validates lineage/serial/version; refuses to overwrite a newer serial without `--force`. |
-| `reconstruct` | Azure (ARG/aztfexport) + repo config | `imports.tf` per workspace | Generates import blocks mapped to existing config addresses; never writes resource config. |
+| `move` | state source | target blob | Validates lineage/serial/version per §4.2; refuses to overwrite a newer serial without `--force`. |
+| `reconstruct` | Azure (Resource Graph + aztft type mapping) + repo config | `imports.tf` per workspace | Generates import blocks mapped to existing config addresses; never writes resource config. |
 | `rewrite` | repo | branch + PR | HCL rewrite preserving comments/formatting. |
-| `verify` | target | evidence pack | Runs `init -reconfigure` + `plan -detailed-exitcode`; exit 0 is required to reach `verified`. |
+| `verify` | target | evidence pack | Runs `init -reconfigure`, `plan -out`, and `show -json`; classifies per §4.1. Zero changes are required to reach `verified`. |
 | `report` | manifest + evidence | Markdown/HTML exit-plan report | Built for a risk reviewer. |
 
 ### Safety invariants
 
+These restate [ADR-0004](adr/0004-safety-invariants.md), which governs if the two disagree.
+
 1. Never delete or mutate anything in the source.
-2. Never `apply` anything except an import-only plan, and only with `--apply-imports`.
-3. A plan with any `update`, `replace`, or `delete` blocks the workspace at `failed` with the diff attached.
+2. Never `apply` anything except an import-only plan (§4.1 classification `import-only`), and only with `--apply-imports`.
+3. A plan with any `update`, `replace`, or `delete` blocks the workspace at `failed` with the diff attached. (§4.1 applies this as an allowlist, so `create` and `forget` block too; see the open question in §9.)
 4. Secrets never hit logs, the manifest, or evidence. Redact by default.
-5. Every mutating step is idempotent and records its result before moving on.
+5. `move` refuses to overwrite a target state with a higher serial unless forced (§4.2).
+6. Every mutating step is idempotent and records its result before moving on ([ADR-0003](adr/0003-manifest-driven-workflow.md)).
+
+### 4.1 `verify` contract
+
+In §4.1 and §4.2, `terraform` means the workspace's resolved engine binary (`terraform` or `tofu`, §3.1). Both produce the same plan-JSON and state formats. The behaviours observed here were measured on Terraform 1.13.3; re-checking them on OpenTofu is an M1 action item (ADR-0006).
+
+**Classification.** Never use `terraform plan -detailed-exitcode` to decide success. An import-only plan exits `2`, exactly like a plan with real changes (observed on Terraform 1.13.3 locally; the exit code doesn't depend on the backend). Instead:
+
+1. Run `terraform init -reconfigure -input=false`, then `terraform plan -input=false -lock-timeout=5m -out=<tmp>`, then `terraform show -json <tmp>`.
+2. Classify each entry of `resource_changes[]` by `change.actions`:
+
+   | `change.actions` | Classification |
+   | --- | --- |
+   | `["no-op"]` without `change.importing` | unchanged |
+   | `["no-op"]` with `change.importing` | import |
+   | `["read"]` (data sources) | allowed |
+   | anything else, including `create`, `update`, `delete`, `["delete","create"]`, `["create","delete"]`, `forget`, and any future action | **blocking** |
+
+   An import whose `actions` is `["update"]` is blocking.
+3. The workspace classification:
+
+   | Plan contents | Classification |
+   | --- | --- |
+   | No blocking entries and no imports | `clean` |
+   | Imports, no blocking entries | `import-only` |
+   | Any blocking entry | `dirty` |
+
+4. Output changes (`output_changes`) are recorded in evidence but don't block.
+5. `resource_drift` is recorded in evidence but doesn't block on its own. Drift that leads to a change shows up in `resource_changes`.
+
+**Phase result.**
+
+| Result | Phase | Notes |
+| --- | --- | --- |
+| `clean` | `verified` | |
+| `import-only` | `failed` | reason `imports pending; run reconstruct --apply-imports` |
+| `dirty` | `failed` | the redacted diff is attached to evidence |
+| Terraform error (exit 1, init or lock failure) | `failed` | reason taken from stderr, redacted |
+
+**CLI exit codes**, aggregated over every workspace the command selected:
+
+| Code | Meaning |
+| --- | --- |
+| `0` | Every selected workspace ended `verified` (or was already `verified` and unchanged) |
+| `1` | groundstate itself failed: usage error, unreadable manifest, missing `terraform` binary |
+| `2` | At least one workspace ended `failed` |
+| `3` | No workspace `failed`, but at least one ended `blocked` |
+
+- If both 2 and 3 apply, the code is `2`.
+- `--output json` prints one result object per workspace: `name`, `phase`, `classification`, `blocking[]` (addresses only), `evidence`.
+
+**Evidence.** Evidence files live under `evidence/`, which is gitignored (`.gitignore`, `SECURITY.md`); only their paths go in the manifest.
+- For the durable copy a risk reviewer needs, `report` (M4) uploads the redacted pack to an `evidence` container in the platform's own storage account.
+- That container has a time-based immutability (WORM) policy, so evidence can't be altered after the fact. It's a plain Azure primitive, per ADR-0005.
+- CI artifacts are a convenience copy only; their retention is too short for audit. Each run writes `evidence/<workspace>/<UTC timestamp>.json` containing:
+- Terraform version
+- provider lock hashes
+- commit SHA
+- the plan JSON with sensitive values removed
+- the classification
+- the identity that ran it (client ID, not token)
+
+### 4.2 `move` rules
+
+`move` writes state only through `terraform state push` (via `terraform-exec`) against the configured `azurerm` backend. That way it inherits Terraform's blob-lease locking and its lineage and serial checks. It never writes the blob directly.
+
+**Working directory.** `move` runs in a scratch directory (`.groundstate/work/<workspace>/`, gitignored) that contains only the generated `backend "azurerm"` block. It never runs in the repo. So `move` doesn't depend on the repo's `cloud {}` block being rewritten first, and `moved` precedes `rewritten` in §3.1. (`state push` from a backend-only directory was sandbox-checked on azurerm, Terraform 1.13.3.)
+
+**Pre-checks**, any of which → `blocked`:
+- The source parses as state format version 4.
+- The source `terraform_version` ≤ the pinned Terraform CLI.
+
+**Decision table** (S = source, T = current target):
+
+| T exists? | Lineage | Serial | Content | Action |
+| --- | --- | --- | --- | --- |
+| no | — | — | — | push |
+| yes | equal | any | **payload** identical | no-op; phase `moved` (idempotent re-run). Checked before any serial comparison |
+| yes | equal | S > T | payload differs | push |
+| yes | equal | S = T | differs | refuse → `blocked`; `--force` does **not** override this |
+| yes | equal | S < T | — | refuse → `blocked`, unless `--force` |
+| yes | differs | any | — | refuse → `blocked`, unless `--force` |
+
+**Payload** means the state JSON minus `serial` (and minus `terraform_version`), normalized and hashed with SHA-256.
+
+The idempotency row has to ignore serial. On azurerm, the first push into an empty key **increments the serial**: a source at serial 1 landed as serial 2, while the local backend kept 1. A naive re-run would then hit the `S < T` row and be refused. Terraform's own `state push` enforces the refusal rows (lower serial, equal serial with different content, differing lineage); all three were sandbox-checked on azurerm with Terraform 1.13.3.
+
+`--force`:
+- applies to one workspace at a time and can't be combined with a multi-workspace filter
+- requires blob versioning to be enabled on the account (§2 of the playbook); if it isn't, `move` refuses
+- records the current target blob's **version ID** before pushing, as the restore point. It never copies raw state into `evidence/` (invariant 4).
+- records the override, the version ID and the operator in evidence
+
+After a push, `move` re-pulls the state and checks the following before recording `moved`:
+- the lineage matches the source
+- the serial is ≥ the source serial (exact equality isn't expected on azurerm)
+- the payload hash matches the source
 
 ## 5. Reconstruct algorithm (v1)
 
 1. Parse the workspace config (`terraform-config-inspect` or HCL directly) into the expected resource addresses and types, expanding `count`/`for_each` where the keys are statically known.
-2. Enumerate live resources in scope with Azure Resource Graph, then use aztfexport's resource→type mapping.
+2. Enumerate live resources in scope with Azure Resource Graph, then map each ID to candidate `azurerm` types with the `magodo/aztft` library ([ADR-0007](adr/0007-azure-type-mapping-via-aztft.md)); aztfexport is not used at runtime. The mapping isn't 1:1: one Azure ID can yield several Terraform types (a storage account maps to `azurerm_storage_account` plus `…_queue_properties` and `…_table_properties`), so the matcher works on (ID, type) pairs.
 3. Match expected addresses to live IDs:
    - exact name match on the `name` attribute when it's a literal
    - tag hints (`groundstate:address`, or common tag conventions)
@@ -135,7 +293,7 @@ The matcher is the core IP. It needs a strong fixture-based test corpus.
   testdata/
   ```
 
-- **Key dependencies:** `hashicorp/go-tfe`, `hashicorp/hcl/v2` (`hclwrite`), `hashicorp/terraform-exec`, `hashicorp/terraform-config-inspect`, `Azure/aztfexport` (library or subprocess, TBD), Azure SDK for Go, `spf13/cobra`, `google/go-github`.
+- **Key dependencies:** `hashicorp/go-tfe`, `hashicorp/hcl/v2` (`hclwrite`), `hashicorp/terraform-exec`, `hashicorp/terraform-config-inspect`, `magodo/aztft` (ID→type mapping, ADR-0007), `opentofu`/`terraform` binaries via `terraform-exec` (ADR-0006), Azure SDK for Go, `spf13/cobra`, `google/go-github`.
 - **Distribution:** goreleaser → GitHub Releases, Homebrew tap, winget; signed checksums; SBOM.
 
 ## 7. Testing strategy
@@ -148,7 +306,7 @@ The matcher is the core IP. It needs a strong fixture-based test corpus.
 
 | Milestone | Contents | Exit criteria |
 | --- | --- | --- |
-| M0 | Playbook published; repo scaffold; ADRs 0001–0003 | Playbook validated in a sandbox |
+| M0 | Playbook published; repo scaffold; ADRs 0001–0005 | Playbook validated in a sandbox |
 | M1 (spike, ~2 weeks) | `discover` (offline + HCP), manifest, `rewrite`, `move`, `verify` | One sample workspace reaches `verified` |
 | M2 | `target` (backend + federated identity + GH Actions) | Pipeline-run plan exit 0 |
 | M3 | `reconstruct` v1 + matcher corpus | ≥80% auto-match on the sample estate, zero false matches |
@@ -159,7 +317,7 @@ The matcher is the core IP. It needs a strong fixture-based test corpus.
 ## 9. Open questions
 
 - Microsoft outside-activity / OSS policy: personal repo vs. Microsoft-sanctioned asset?
-- aztfexport as a library vs. a subprocess (API stability, license, binary size).
 - Private module registry: out of scope, or a simple "mirror to a Git tag / Azure Artifacts" helper?
-- OpenTofu support (state encryption, `tofu` binary) — cheap to add early?
 - Multi-cloud workspaces (AWS/GCP resources alongside Azure) — report only?
+- ADR-0004 invariant 3 lists `update`/`replace`/`delete`. §4.1 also blocks `create` and `forget`. Confirm the allowlist reading, or amend through a superseding ADR.
+- `target --apply` (M2) provisions backend resources. Is that inside invariant 2's "only `apply` an import-only plan"? Proposed reading: invariant 2 governs the *migrated workspaces'* state. Bootstrapping the backend is a separate, explicitly flagged operation with its own state.
