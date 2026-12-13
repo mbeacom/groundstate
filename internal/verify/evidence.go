@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/mbeacom/groundstate/internal/engine"
 )
 
 // EvidenceSchema versions the evidence file format.
@@ -30,6 +32,11 @@ type Evidence struct {
 	} `json:"engine"`
 	// Commit is the HEAD of the workspace checkout, if it is a git repo.
 	Commit string `json:"commit,omitempty"`
+	// TreeDirty is true when the checkout had uncommitted changes, so the
+	// plan may not correspond to Commit.
+	TreeDirty bool `json:"treeDirty,omitempty"`
+	// Backend is the backend init bound the directory to.
+	Backend *engine.Backend `json:"backend,omitempty"`
 	// LockFileSHA256 hashes .terraform.lock.hcl (provider pins and hashes).
 	LockFileSHA256 string `json:"lockFileSha256,omitempty"`
 	// ClientID is the identity that ran the plan, when known (an ID, never a token).
@@ -49,6 +56,8 @@ func NewEvidence(workspace, dir, groundstateVersion, engineName, engineVersion s
 		GeneratedAt: now.UTC(),
 		Groundstate: groundstateVersion,
 		Commit:      gitHead(dir),
+		TreeDirty:   gitDirty(dir),
+		Backend:     rr.Backend,
 		ClientID:    os.Getenv("ARM_CLIENT_ID"),
 		Outcome:     rr.Outcome,
 		Reason:      rr.Reason,
@@ -90,6 +99,11 @@ func (e Evidence) Write(root string) (string, error) {
 		return "", err
 	}
 	return rel, f.Close()
+}
+
+func gitDirty(dir string) bool {
+	out, err := exec.Command("git", "-C", dir, "status", "--porcelain", "--", ".").Output()
+	return err == nil && len(strings.TrimSpace(string(out))) > 0
 }
 
 func gitHead(dir string) string {

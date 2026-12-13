@@ -2,6 +2,7 @@
 package cli
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -35,9 +36,16 @@ func (e *exitError) Unwrap() error { return e.err }
 
 // Execute runs the root command and returns the process exit code.
 func Execute(args []string, stdout, stderr io.Writer) int {
+	return ExecuteContext(context.Background(), args, stdout, stderr)
+}
+
+// ExecuteContext is Execute with a context; cancelling it (main wires
+// SIGINT/SIGTERM) stops the engine and unwinds cleanly, releasing the
+// manifest lock and removing temporary plan files.
+func ExecuteContext(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	root := newRoot(stdout, stderr)
 	root.SetArgs(args)
-	err := root.Execute()
+	err := root.ExecuteContext(ctx)
 	if err == nil {
 		return verify.ExitOK
 	}

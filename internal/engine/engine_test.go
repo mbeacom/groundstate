@@ -109,3 +109,59 @@ func TestEngineErrorMessageIsGeneric(t *testing.T) {
 		t.Fatal("Error() leaks Detail")
 	}
 }
+
+func TestResolveRejectsOtherProduct(t *testing.T) {
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "terraform")
+	// A binary that claims the right version number but is the other engine.
+	if err := os.WriteFile(bin, []byte("#!/bin/sh\necho 'OpenTofu v1.13.3'\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	_, err := Resolve(context.Background(), manifest.Engine{Name: manifest.EngineTerraform, Version: "1.13.3"}, bin)
+	if !errors.Is(err, ErrUnavailable) || !strings.Contains(err.Error(), "OpenTofu") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestReadBackend(t *testing.T) {
+	dir := t.TempDir()
+	if b, err := ReadBackend(dir); err != nil || b != (Backend{Type: "local"}) {
+		t.Fatalf("no record: %+v %v", b, err)
+	}
+	rec := `{"version":3,"backend":{"type":"azurerm","config":{"storage_account_name":"sa","container_name":"c","key":"k.tfstate","use_azuread_auth":true,"client_secret":null},"hash":1}}`
+	if err := os.MkdirAll(filepath.Join(dir, ".terraform"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, ".terraform", "terraform.tfstate"), []byte(rec), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	want := Backend{Type: "azurerm", StorageAccount: "sa", Container: "c", Key: "k.tfstate"}
+	if b, err := ReadBackend(dir); err != nil || b != want {
+		t.Fatalf("azurerm: %+v %v", b, err)
+	}
+	t.Setenv("TF_DATA_DIR", "elsewhere")
+	if b, _ := ReadBackend(dir); b.Type != "local" {
+		t.Fatalf("TF_DATA_DIR ignored: %+v", b)
+	}
+}
+
+// The engine's own backend record must parse the same way on both engines.
+func TestExecBackendRecord(t *testing.T) {
+	e, path := engineUnderTest(t)
+	ctx := context.Background()
+	work := copyDir(t, filepath.Join("testdata", "localbackend"))
+	x, err := New(work, path, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := x.Init(ctx); err != nil {
+		t.Fatalf("init: %v", err.(*Error).Detail)
+	}
+	b, err := x.Backend()
+	if err != nil || b.Type != "local" {
+		t.Fatalf("%s backend = %+v, %v", e.Name, b, err)
+	}
+	if _, err := os.Stat(filepath.Join(work, ".terraform", "terraform.tfstate")); err != nil {
+		t.Fatalf("%s did not write a backend record: %v", e.Name, err)
+	}
+}

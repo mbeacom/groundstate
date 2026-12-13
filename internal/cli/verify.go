@@ -142,7 +142,13 @@ func runVerify(ctx context.Context, cmd *cobra.Command, g *globals, o *verifyOpt
 		if err != nil {
 			return toolErr("workspace %q: %w", j.ws.Name, err)
 		}
-		rr, err := verify.Run(ctx, r)
+		want := engine.Backend{Type: "azurerm", StorageAccount: m.Target.Backend.StorageAccount, Container: j.ws.Container, Key: j.ws.Key}
+		rr, err := verify.Run(ctx, r, want)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			// Interrupted: the engine was killed, so its failure says nothing
+			// about the workspace. Record nothing.
+			return toolErr("workspace %q: interrupted: %w", j.ws.Name, ctxErr)
+		}
 		if err != nil {
 			return toolErr("workspace %q: %w", j.ws.Name, err)
 		}

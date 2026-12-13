@@ -171,7 +171,9 @@ In §4.1 and §4.2, `terraform` means the workspace's resolved engine binary (`t
 
 **Classification.** Never use `terraform plan -detailed-exitcode` to decide success. An import-only plan exits `2`, exactly like a plan with real changes (observed on Terraform 1.13.3 locally; the exit code doesn't depend on the backend). Instead:
 
-1. Run `terraform init -reconfigure -input=false`, then `terraform plan -input=false -lock-timeout=5m -out=<tmp>`, then `terraform show -json <tmp>`.
+1. Run `terraform init -reconfigure -input=false`.
+   - **Backend check:** read the backend binding init recorded (`<TF_DATA_DIR or .terraform>/terraform.tfstate`; no record means the implicit `local` backend). Unless it's `azurerm` with the manifest's storage account and the workspace's container and key, the workspace is `failed` and no plan runs. A clean plan against HCP (an unrewritten `cloud {}` block) or against local state proves nothing about the target.
+   - Then run `terraform plan -input=false -lock-timeout=5m -out=<tmp>`, then `terraform show -json <tmp>`. `<tmp>` is a private temp directory that's removed afterwards.
 2. Classify each entry of `resource_changes[]` by `change.actions`:
 
    | `change.actions` | Classification |
@@ -199,7 +201,8 @@ In §4.1 and §4.2, `terraform` means the workspace's resolved engine binary (`t
 | --- | --- | --- |
 | `clean` | `verified` | |
 | `import-only` | `failed` | reason `imports pending; run reconstruct --apply-imports` |
-| `dirty` | `failed` | the redacted diff is attached to evidence |
+| `dirty` | `failed` | evidence lists each blocking address and its actions (no values) |
+| wrong backend after init | `failed` | reason names the bound and expected backends |
 | Terraform error (exit 1, init or lock failure) | `failed` | reason names the failed step only (`engine plan failed`); evidence records the step. Engine stderr is never persisted, because it can quote values. `--show-engine-output` streams it to the operator's terminal. |
 
 **CLI exit codes**, aggregated over every workspace the command selected:
@@ -221,11 +224,12 @@ In §4.1 and §4.2, `terraform` means the workspace's resolved engine binary (`t
 - CI artifacts are a convenience copy only; their retention is too short for audit. Each run writes `evidence/<workspace>/<UTC timestamp>.json` containing:
 - engine name and version, and the groundstate version
 - the SHA-256 of `.terraform.lock.hcl` (the provider pins and hashes)
-- commit SHA
+- commit SHA, and `treeDirty` when the checkout had uncommitted changes (so the plan may not match the SHA)
+- the backend init bound to (type, storage account, container, key)
 - the classification, with addresses and action names only. No resource or output **values** are kept, sensitive or not, which is stricter than redacting the plan JSON (ADR-0004 invariant 4).
 - the identity that ran it (client ID, not token)
 
-Evidence files are created with mode `0600` and never overwritten. Before running any engine, `verify run` checks every selected workspace: it's in the manifest, its phase may move to `verified` (§3.1), its directory exists, and the pinned engine binary reports exactly the pinned version. Any failure there exits `1` and changes nothing.
+Evidence files are created with mode `0600` and never overwritten. Before running any engine, `verify run` checks every selected workspace: it's in the manifest, its phase may move to `verified` (§3.1), its directory exists, and the pinned engine binary reports exactly the pinned product (`Terraform` or `OpenTofu`) and version. Any failure there exits `1` and changes nothing. An interrupt (SIGINT/SIGTERM) also exits `1` and records nothing for the interrupted workspace.
 
 ### 4.2 `move` rules
 

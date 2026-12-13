@@ -21,10 +21,14 @@ import (
 const leak = "hunter2-SUPER-SECRET"
 
 type fake struct {
-	plan   *tfjson.Plan
-	failAt engine.Stage
-	calls  *int
+	plan    *tfjson.Plan
+	failAt  engine.Stage
+	calls   *int
+	backend engine.Backend
+	onPlan  func()
 }
+
+func (f fake) Backend() (engine.Backend, error) { return f.backend, nil }
 
 func (f fake) err(s engine.Stage) error {
 	if f.failAt == s {
@@ -36,7 +40,13 @@ func (f fake) Init(context.Context) error {
 	*f.calls++
 	return f.err(engine.StageInit)
 }
-func (f fake) Plan(context.Context, string) error { return f.err(engine.StagePlan) }
+func (f fake) Plan(context.Context, string) error {
+	if f.onPlan != nil {
+		f.onPlan()
+		return &engine.Error{Stage: engine.StagePlan, Detail: context.Canceled}
+	}
+	return f.err(engine.StagePlan)
+}
 func (f fake) ShowPlan(context.Context, string) (*tfjson.Plan, error) {
 	if err := f.err(engine.StageShow); err != nil {
 		return nil, err
@@ -65,8 +75,22 @@ func setup(t *testing.T, phase manifest.Phase) (mpath, checkout string) {
 	return mpath, checkout
 }
 
-func useFake(t *testing.T, f fake) *int {
+// targetOf is the manifest target backend for the first workspace.
+func targetOf(t *testing.T, mpath string) engine.Backend {
 	t.Helper()
+	m, err := manifest.Load(mpath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := m.Workspaces[0]
+	return engine.Backend{Type: "azurerm", StorageAccount: m.Target.Backend.StorageAccount, Container: w.Container, Key: w.Key}
+}
+
+func useFake(t *testing.T, mpath string, f fake) *int {
+	t.Helper()
+	if f.backend == (engine.Backend{}) {
+		f.backend = targetOf(t, mpath)
+	}
 	calls := 0
 	f.calls = &calls
 	oldF, oldR, oldNow := runnerFactory, resolveEngine, now
@@ -109,7 +133,7 @@ func status(t *testing.T, mpath string) manifest.Status {
 
 func TestVerifyRunClean(t *testing.T) {
 	mpath, co := setup(t, manifest.PhaseRewritten)
-	useFake(t, fake{plan: fixture(t, "clean.json")})
+	useFake(t, mpath, fake{plan: fixture(t, "clean.json")})
 	code, out, errs := run(t, "verify", "run", "--manifest", mpath, "--checkout", co, "--workspace", wsName(t, mpath))
 	if code != 0 {
 		t.Fatalf("exit %d\n%s%s", code, out, errs)
@@ -128,7 +152,7 @@ func TestVerifyRunClean(t *testing.T) {
 
 func TestVerifyRunDirtyFails(t *testing.T) {
 	mpath, co := setup(t, manifest.PhaseRewritten)
-	useFake(t, fake{plan: fixture(t, "dirty.json")})
+	useFake(t, mpath, fake{plan: fixture(t, "dirty.json")})
 	code, out, _ := run(t, "-o", "json", "verify", "run", "--manifest", mpath, "--checkout", co, "--workspace", wsName(t, mpath))
 	if code != verify.ExitFailed {
 		t.Fatalf("exit %d\n%s", code, out)
@@ -144,7 +168,7 @@ func TestVerifyRunDirtyFails(t *testing.T) {
 
 func TestVerifyRunImportOnlyFails(t *testing.T) {
 	mpath, co := setup(t, manifest.PhaseRewritten)
-	useFake(t, fake{plan: fixture(t, "import_only.json")})
+	useFake(t, mpath, fake{plan: fixture(t, "import_only.json")})
 	if code, _, _ := run(t, "verify", "run", "--manifest", mpath, "--checkout", co, "--workspace", wsName(t, mpath)); code != verify.ExitFailed {
 		t.Fatalf("exit %d", code)
 	}
@@ -156,7 +180,7 @@ func TestVerifyRunImportOnlyFails(t *testing.T) {
 // ADR-0004 invariant 4: engine output reaches neither manifest nor evidence.
 func TestInvariant4_VerifyRunEngineFailureDoesNotLeak(t *testing.T) {
 	mpath, co := setup(t, manifest.PhaseRewritten)
-	useFake(t, fake{failAt: engine.StagePlan})
+	useFake(t, mpath, fake{failAt: engine.StagePlan})
 	code, out, errs := run(t, "verify", "run", "--manifest", mpath, "--checkout", co, "--workspace", wsName(t, mpath))
 	if code != verify.ExitFailed {
 		t.Fatalf("exit %d", code)
@@ -198,7 +222,7 @@ func TestVerifyRunRefusesBeforeRunningEngine(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			mpath, co := setup(t, tt.phase)
 			before, _ := os.ReadFile(mpath)
-			calls := useFake(t, fake{plan: fixture(t, "clean.json")})
+			calls := useFake(t, mpath, fake{plan: fixture(t, "clean.json")})
 			args := append([]string{"verify", "run", "--manifest", mpath}, tt.args(wsName(t, mpath), co)...)
 			if code, _, _ := run(t, args...); code != verify.ExitToolError {
 				t.Fatalf("exit %d, want 1", code)
@@ -216,7 +240,7 @@ func TestVerifyRunRefusesBeforeRunningEngine(t *testing.T) {
 
 func TestVerifyRunRespectsLock(t *testing.T) {
 	mpath, co := setup(t, manifest.PhaseRewritten)
-	calls := useFake(t, fake{plan: fixture(t, "clean.json")})
+	calls := useFake(t, mpath, fake{plan: fixture(t, "clean.json")})
 	unlock, err := manifest.Lock(mpath)
 	if err != nil {
 		t.Fatal(err)
@@ -227,8 +251,10 @@ func TestVerifyRunRespectsLock(t *testing.T) {
 	}
 }
 
-// End to end with the real engine binary (skipped when absent).
-func TestVerifyRunRealEngine(t *testing.T) {
+// ADR-0004 invariant 3, end to end with the real engine binary (skipped when
+// absent): the fixtures have no backend block, so init binds the implicit
+// local backend. Even the clean fixture must not reach verified.
+func TestInvariant3_RealEngineWrongBackendNeverVerifies(t *testing.T) {
 	name := os.Getenv("GROUNDSTATE_TEST_ENGINE")
 	if name == "" {
 		name = "terraform"
@@ -243,7 +269,7 @@ func TestVerifyRunRealEngine(t *testing.T) {
 	out, _ := exec.Command(bin, "version").Output()
 	v := strings.TrimPrefix(strings.Fields(string(out))[1], "v")
 
-	for fixture, want := range map[string]int{"clean": 0, "dirty": 2} {
+	for _, fixture := range []string{"clean", "dirty"} {
 		t.Run(fixture, func(t *testing.T) {
 			mpath, co := setup(t, manifest.PhaseRewritten)
 			m, _ := manifest.Load(mpath)
@@ -258,9 +284,33 @@ func TestVerifyRunRealEngine(t *testing.T) {
 				t.Fatal(err)
 			}
 			code, stdout, stderr := run(t, "verify", "run", "--manifest", mpath, "--checkout", co, "--workspace", m.Workspaces[0].Name)
-			if code != want {
-				t.Fatalf("exit %d, want %d\n%s%s", code, want, stdout, stderr)
+			if code != verify.ExitFailed {
+				t.Fatalf("exit %d, want 2\n%s%s", code, stdout, stderr)
+			}
+			if st := status(t, mpath); st.Phase != manifest.PhaseFailed || !strings.Contains(st.Reason, "bound to backend local") {
+				t.Fatalf("status = %+v", st)
 			}
 		})
+	}
+}
+
+// An interrupt mid-plan records nothing and releases the lock.
+func TestVerifyRunInterruptRecordsNothing(t *testing.T) {
+	mpath, co := setup(t, manifest.PhaseRewritten)
+	before, _ := os.ReadFile(mpath)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	useFake(t, mpath, fake{plan: fixture(t, "clean.json"), onPlan: cancel})
+	var out, errb strings.Builder
+	code := ExecuteContext(ctx, []string{"verify", "run", "--manifest", mpath, "--checkout", co, "--workspace", wsName(t, mpath)}, &out, &errb)
+	if code != verify.ExitToolError || !strings.Contains(errb.String(), "interrupted") {
+		t.Fatalf("exit %d: %s", code, errb.String())
+	}
+	after, _ := os.ReadFile(mpath)
+	if string(before) != string(after) {
+		t.Fatal("manifest changed on interrupt")
+	}
+	if _, err := os.Stat(mpath + ".lock"); !os.IsNotExist(err) {
+		t.Fatal("lock not released on interrupt")
 	}
 }

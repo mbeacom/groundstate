@@ -19,14 +19,21 @@ type RunResult struct {
 	// EngineErr is the failed engine step, if any. Its Detail may contain
 	// engine stderr and must not be persisted (ADR-0004 invariant 4).
 	EngineErr *engine.Error
+	// Backend is what the directory was bound to after init, if init ran.
+	Backend *engine.Backend
 }
 
-// Run executes init → plan → show -json → Classify for one workspace.
+// Run executes init → backend check → plan → show -json → Classify for one
+// workspace. want is the manifest's target backend: if init bound the
+// directory to anything else (an unrewritten cloud {} block, the implicit
+// local backend, another account, container or key) the workspace fails
+// without planning, because a clean plan against the wrong state proves
+// nothing (ADR-0004 invariant 3).
 //
 // The plan file is written to a private temporary directory outside the
 // workspace and removed afterwards: plan files can contain secrets
 // (`.gitignore`, SECURITY.md).
-func Run(ctx context.Context, r engine.Runner) (RunResult, error) {
+func Run(ctx context.Context, r engine.Runner, want engine.Backend) (RunResult, error) {
 	tmp, err := os.MkdirTemp("", "groundstate-verify-*")
 	if err != nil {
 		return RunResult{}, err
@@ -39,6 +46,14 @@ func Run(ctx context.Context, r engine.Runner) (RunResult, error) {
 
 	if err := r.Init(ctx); err != nil {
 		return engineFailure(err)
+	}
+	got, err := r.Backend()
+	if err != nil {
+		return RunResult{Outcome: OutcomeFailed, Reason: "backend binding could not be read after init"}, nil
+	}
+	if got != want {
+		return RunResult{Outcome: OutcomeFailed, Backend: &got,
+			Reason: fmt.Sprintf("bound to backend %s, manifest target is %s", got, want)}, nil
 	}
 	if err := r.Plan(ctx, planFile); err != nil {
 		return engineFailure(err)
@@ -53,7 +68,7 @@ func Run(ctx context.Context, r engine.Runner) (RunResult, error) {
 		return RunResult{Outcome: OutcomeFailed, Reason: "plan JSON could not be classified"}, nil
 	}
 	o, reason := OutcomeFor(res)
-	return RunResult{Result: res, Outcome: o, Reason: reason}, nil
+	return RunResult{Result: res, Outcome: o, Reason: reason, Backend: &got}, nil
 }
 
 func engineFailure(err error) (RunResult, error) {

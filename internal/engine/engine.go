@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"io"
 	"os/exec"
+	"strings"
 
 	"github.com/hashicorp/terraform-exec/tfexec"
 	tfjson "github.com/hashicorp/terraform-json"
@@ -50,6 +51,8 @@ type Runner interface {
 	Init(ctx context.Context) error
 	Plan(ctx context.Context, planFile string) error
 	ShowPlan(ctx context.Context, planFile string) (*tfjson.Plan, error)
+	// Backend reports the backend the directory is bound to after Init.
+	Backend() (Backend, error)
 }
 
 // Resolve finds the binary for e and checks it reports exactly e.Version.
@@ -62,6 +65,15 @@ func Resolve(ctx context.Context, e manifest.Engine, explicitPath string) (strin
 			return "", fmt.Errorf("%w: %s not found on PATH", ErrUnavailable, e.Name)
 		}
 		path = p
+	}
+	// The two engines' version numbers overlap, so check the product too:
+	// `--engine-path` pointing at the other engine must not pass.
+	out, err := exec.CommandContext(ctx, path, "version").Output()
+	if err != nil {
+		return "", fmt.Errorf("%w: cannot run %s version", ErrUnavailable, path)
+	}
+	if got, want := productOf(string(out)), productName[e.Name]; got != want {
+		return "", fmt.Errorf("%w: %s is %q, manifest pins %s", ErrUnavailable, path, got, e.Name)
 	}
 	tf, err := tfexec.NewTerraform(".", path)
 	if err != nil {
@@ -77,9 +89,24 @@ func Resolve(ctx context.Context, e manifest.Engine, explicitPath string) (strin
 	return path, nil
 }
 
+var productName = map[manifest.EngineName]string{
+	manifest.EngineTerraform: "Terraform",
+	manifest.EngineTofu:      "OpenTofu",
+}
+
+// productOf returns the first word of `<engine> version` output.
+func productOf(versionOutput string) string {
+	f := strings.Fields(versionOutput)
+	if len(f) == 0 {
+		return ""
+	}
+	return f[0]
+}
+
 // Exec is a Runner backed by terraform-exec.
 type Exec struct {
-	tf *tfexec.Terraform
+	tf  *tfexec.Terraform
+	dir string
 }
 
 // New builds a Runner for dir. engineOutput receives the engine's stdout and
@@ -94,7 +121,7 @@ func New(dir, execPath string, engineOutput io.Writer) (*Exec, error) {
 	}
 	tf.SetStdout(engineOutput)
 	tf.SetStderr(engineOutput)
-	return &Exec{tf: tf}, nil
+	return &Exec{tf: tf, dir: dir}, nil
 }
 
 // Init runs `init -reconfigure -input=false`. -reconfigure never migrates
@@ -123,3 +150,6 @@ func (x *Exec) ShowPlan(ctx context.Context, planFile string) (*tfjson.Plan, err
 	}
 	return p, nil
 }
+
+// Backend reads the backend binding recorded by Init.
+func (x *Exec) Backend() (Backend, error) { return ReadBackend(x.dir) }

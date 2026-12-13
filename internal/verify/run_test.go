@@ -17,10 +17,21 @@ import (
 
 const secret = "hunter2-SUPER-SECRET"
 
+var target = engine.Backend{Type: "azurerm", StorageAccount: "stplatformtfstate", Container: "payments", Key: "prod.tfstate"}
+
 type fakeRunner struct {
 	failAt   engine.Stage
 	plan     *tfjson.Plan
 	planFile string
+	backend  *engine.Backend // nil means bound to target
+	planned  bool
+}
+
+func (f *fakeRunner) Backend() (engine.Backend, error) {
+	if f.backend != nil {
+		return *f.backend, nil
+	}
+	return target, nil
 }
 
 func (f *fakeRunner) fail(s engine.Stage) error {
@@ -32,6 +43,7 @@ func (f *fakeRunner) fail(s engine.Stage) error {
 func (f *fakeRunner) Init(context.Context) error { return f.fail(engine.StageInit) }
 func (f *fakeRunner) Plan(_ context.Context, p string) error {
 	f.planFile = p
+	f.planned = true
 	return f.fail(engine.StagePlan)
 }
 func (f *fakeRunner) ShowPlan(context.Context, string) (*tfjson.Plan, error) {
@@ -62,7 +74,7 @@ func TestRunOutcomes(t *testing.T) {
 	} {
 		t.Run(fixture, func(t *testing.T) {
 			f := &fakeRunner{plan: fixturePlan(t, fixture)}
-			rr, err := Run(context.Background(), f)
+			rr, err := Run(context.Background(), f, target)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -79,7 +91,7 @@ func TestRunOutcomes(t *testing.T) {
 // ADR-0004 invariant 3: a run whose engine step fails never verifies.
 func TestInvariant3_EngineFailureNeverVerifies(t *testing.T) {
 	for _, st := range []engine.Stage{engine.StageInit, engine.StagePlan, engine.StageShow} {
-		rr, err := Run(context.Background(), &fakeRunner{failAt: st, plan: fixturePlan(t, "clean.json")})
+		rr, err := Run(context.Background(), &fakeRunner{failAt: st, plan: fixturePlan(t, "clean.json")}, target)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -87,7 +99,7 @@ func TestInvariant3_EngineFailureNeverVerifies(t *testing.T) {
 			t.Fatalf("stage %s: %+v", st, rr)
 		}
 	}
-	rr, _ := Run(context.Background(), &fakeRunner{plan: nil})
+	rr, _ := Run(context.Background(), &fakeRunner{plan: nil}, target)
 	if rr.Outcome == OutcomeVerified {
 		t.Fatal("nil plan verified")
 	}
@@ -97,9 +109,9 @@ func TestInvariant3_EngineFailureNeverVerifies(t *testing.T) {
 func TestInvariant4_EvidenceOmitsEngineOutputAndValues(t *testing.T) {
 	root := t.TempDir()
 	cases := []RunResult{}
-	rr, _ := Run(context.Background(), &fakeRunner{failAt: engine.StagePlan})
+	rr, _ := Run(context.Background(), &fakeRunner{failAt: engine.StagePlan}, target)
 	cases = append(cases, rr)
-	rr, _ = Run(context.Background(), &fakeRunner{plan: fixturePlan(t, "dirty.json")})
+	rr, _ = Run(context.Background(), &fakeRunner{plan: fixturePlan(t, "dirty.json")}, target)
 	cases = append(cases, rr)
 	for i, rr := range cases {
 		ev := NewEvidence("payments", root, "test", "terraform", "1.13.3", rr, time.Unix(int64(i), 0))
@@ -138,5 +150,33 @@ func TestEvidenceWriteRefusesBadNamesAndOverwrite(t *testing.T) {
 	}
 	if _, err := ev.Write(root); err == nil {
 		t.Fatal("evidence overwritten")
+	}
+}
+
+// ADR-0004 invariant 3: a clean plan against any backend other than the
+// manifest target never verifies, and the plan is not even run.
+func TestInvariant3_WrongBackendNeverVerifies(t *testing.T) {
+	wrong := []engine.Backend{
+		{Type: "local"},
+		{Type: "cloud"},
+		{Type: "azurerm", StorageAccount: "other", Container: target.Container, Key: target.Key},
+		{Type: "azurerm", StorageAccount: target.StorageAccount, Container: "other", Key: target.Key},
+		{Type: "azurerm", StorageAccount: target.StorageAccount, Container: target.Container, Key: "other.tfstate"},
+	}
+	for _, b := range wrong {
+		t.Run(b.String(), func(t *testing.T) {
+			b := b
+			f := &fakeRunner{plan: fixturePlan(t, "clean.json"), backend: &b}
+			rr, err := Run(context.Background(), f, target)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if rr.Outcome == OutcomeVerified || f.planned {
+				t.Fatalf("outcome %s, planned %v", rr.Outcome, f.planned)
+			}
+			if !strings.Contains(rr.Reason, "manifest target is") || rr.Backend == nil || *rr.Backend != b {
+				t.Fatalf("result = %+v", rr)
+			}
+		})
 	}
 }
