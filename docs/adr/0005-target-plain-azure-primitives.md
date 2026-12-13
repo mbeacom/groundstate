@@ -2,7 +2,7 @@
 schemaVersion: 0.2.0
 id: "0005"
 title: "Target plain Azure primitives, not another hosted control plane"
-status: proposed
+status: accepted
 date: 2026-12-13
 deciders: ["@mbeacom"]
 tags: [product, scope]
@@ -16,6 +16,9 @@ affects:
   - {type: path, pattern: "docs/spec.md"}
 provenance:
   authoredBy: agent-drafted
+  ratifiedBy: "@mbeacom"
+review:
+  decidedAt: 2026-12-13T16:26:42Z
 ---
 
 # ADR-0005: Target plain Azure primitives, not another hosted control plane

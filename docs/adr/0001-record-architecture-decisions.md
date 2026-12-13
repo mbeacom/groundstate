@@ -2,7 +2,7 @@
 schemaVersion: 0.2.0
 id: "0001"
 title: "Record architecture decisions in git and enforce them with adrkit"
-status: proposed
+status: accepted
 date: 2026-12-13
 deciders: ["@mbeacom"]
 tags: [process, adrkit]
@@ -16,6 +16,9 @@ affects:
   - {type: path, pattern: ".github/workflows/adr*.yml"}
 provenance:
   authoredBy: agent-drafted
+  ratifiedBy: "@mbeacom"
+review:
+  decidedAt: 2026-12-13T16:26:42Z
 ---
 
 # ADR-0001: Record architecture decisions in git and enforce them with adrkit
