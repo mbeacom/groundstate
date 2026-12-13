@@ -81,7 +81,7 @@ func TestBuild(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(skipped) != 1 {
+	if len(skipped) != 0 {
 		t.Fatalf("skipped backups = %+v", skipped)
 	}
 	var configs []Config
@@ -120,7 +120,7 @@ func TestBuild(t *testing.T) {
 	if mm.StateSource != "backup://backups/move-me.2026-12-10.tfstate" || mm.Container != "move-me" || mm.Key != DefaultKey || mm.Status.Phase != manifest.PhaseDiscovered {
 		t.Fatalf("move-me workspace = %+v", mm)
 	}
-	if strings.Join(r.Orphans, ",") != "orphan" {
+	if len(r.Orphans) != 2 || !strings.HasSuffix(r.Orphans[1], "orphan.tfstate") {
 		t.Fatalf("orphans = %v", r.Orphans)
 	}
 	// Every candidate must be a valid manifest workspace.
@@ -253,5 +253,88 @@ func TestBuildSkipsBlobCollisions(t *testing.T) {
 	}
 	if strings.Join(names, ",") != "C-D,other" || len(r.Skipped) != 2 {
 		t.Fatalf("candidates %v skipped %+v", names, r.Skipped)
+	}
+}
+
+func fixture(t *testing.T, name string) string {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join("..", "state", "testdata", name))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
+// Layouts real backups arrive in, and formats that look like state but aren't.
+func TestScanBackupsLayoutsAndFormats(t *testing.T) {
+	bk := t.TempDir()
+	write(t, filepath.Join(bk, "flat-ws.tfstate"), stateDoc("L1", 1, "1.13.3", "a"))
+	write(t, filepath.Join(bk, "dir-ws", "sv-g4rqST72reoHMM5a.tfstate"), stateDoc("L2", 9, "1.13.3", "a"))
+	write(t, filepath.Join(bk, "dated-ws", "2026-12-01", "terraform.tfstate"), stateDoc("L3", 2, "1.13.3", "a"))
+	write(t, filepath.Join(bk, "local-ws", "terraform.tfstate.backup"), stateDoc("L4", 4, "1.13.3", "a"))
+	write(t, filepath.Join(bk, "pull-ws.json"), stateDoc("L5", 3, "1.13.3", "a"))
+	write(t, filepath.Join(bk, "err-ws", "errored.tfstate"), stateDoc("L6", 5, "1.13.3", "a"))
+	for _, eng := range []string{"terraform", "tofu"} {
+		write(t, filepath.Join(bk, "json-"+eng, "state.json"), fixture(t, eng+"_show_json.json"))
+		write(t, filepath.Join(bk, "cfg-"+eng, ".terraform", "terraform.tfstate"), fixture(t, eng+"_backend_config.json"))
+	}
+	write(t, filepath.Join(bk, "api-ws", "sv-abc.json"), `{"data":{"id":"sv-abc","type":"state-versions","attributes":{"hosted-state-download-url":"https://archivist.example.invalid/v1/object/SIGNED"}}}`)
+	write(t, filepath.Join(bk, "pkg", "package.json"), `{"name":"x"}`)
+	write(t, filepath.Join(bk, "dir-ws", ".terraform", "providers", "p", "big.json"), stateDoc("L9", 1, "1.13.3"))
+	write(t, filepath.Join(bk, "nameless", "terraform.tfstate"), stateDoc("L7", 1, "1.13.3", "a"))
+
+	backups, skipped, err := ScanBackups(bk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(skipped) != 3 { // two backend records, one API response
+		t.Fatalf("skipped = %+v", skipped)
+	}
+	for _, s := range skipped {
+		if strings.Contains(s.Reason, "SIGNED") || strings.Contains(s.What, "SIGNED") {
+			t.Fatal("API response content leaked")
+		}
+	}
+	var cfgs []Config
+	for _, ws := range []string{"flat-ws", "dir-ws", "dated-ws", "local-ws", "pull-ws", "err-ws", "json-terraform", "json-tofu"} {
+		cfgs = append(cfgs, Config{Repo: "github.com/c/r", Path: ws, Binding: binding(ws)})
+	}
+	r := Build(cfgs, backups, t.TempDir(), "1.13.3", nil)
+	got := map[string]Candidate{}
+	for _, c := range r.Candidates {
+		got[c.Name] = c
+	}
+	for ws, serial := range map[string]uint64{"flat-ws": 1, "dir-ws": 9, "dated-ws": 2, "local-ws": 4, "pull-ws": 3, "err-ws": 5} {
+		c := got[ws]
+		if c.Strategy != manifest.StrategyMove || c.Backup == nil || c.Backup.Snapshot.Serial != serial {
+			t.Errorf("%s: %+v", ws, c)
+		}
+	}
+	if !strings.Contains(strings.Join(got["err-ws"].Warnings, "|"), "could not save state") {
+		t.Errorf("err-ws warnings: %v", got["err-ws"].Warnings)
+	}
+	for _, ws := range []string{"json-terraform", "json-tofu"} {
+		if c := got[ws]; c.Strategy != manifest.StrategyReconstruct || !strings.Contains(strings.Join(c.Warnings, "|"), "hosted-state-download-url") {
+			t.Errorf("%s: %s %v", ws, c.Strategy, c.Warnings)
+		}
+	}
+	if len(r.Orphans) != 1 || !strings.Contains(r.Orphans[0], "nameless") {
+		t.Fatalf("orphans = %v", r.Orphans)
+	}
+}
+
+func TestCandidateNames(t *testing.T) {
+	for rel, want := range map[string]string{
+		"ws.tfstate":                               "ws",
+		"ws.2026-12-01.tfstate":                    "ws",
+		"a/ws/terraform.tfstate":                   "ws,a",
+		"ws/sv-g4rqST72reoHMM5a.tfstate":           "ws",
+		"terraform.tfstate.d/ws/terraform.tfstate": "ws",
+		"errored.tfstate":                          "",
+		"x/state.json":                             "x",
+	} {
+		if got := strings.Join(candidateNames(filepath.FromSlash(rel)), ","); got != want {
+			t.Errorf("candidateNames(%q) = %q, want %q", rel, got, want)
+		}
 	}
 }

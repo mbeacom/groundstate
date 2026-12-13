@@ -172,3 +172,20 @@ func TestDiscoverDryRunJSONShowsWorkspace(t *testing.T) {
 	}
 	t.Fatalf("api-prod workspace missing from JSON:\n%s", out)
 }
+
+func TestDiscoverExplicitBackup(t *testing.T) {
+	mpath, co := setupDiscover(t, "https://github.com/contoso/payments.git")
+	odd := filepath.Join(t.TempDir(), "sv-g4rqST72reoHMM5a.tfstate")
+	writeFile(t, odd, string(stateDoc("L-jobs", 2, "a")))
+	code, out, errs := run(t, "discover", "--manifest", mpath, "--repo", co, "--backup", "jobs-prod="+odd)
+	if code != 0 {
+		t.Fatalf("exit %d %s", code, errs)
+	}
+	m, _ := manifest.Load(mpath)
+	if j := findWorkspace(m, "jobs-prod"); j.Strategy != manifest.StrategyMove || j.StateSource != "file://"+odd {
+		t.Fatalf("jobs-prod = %+v\n%s", j, out)
+	}
+	if code, _, errs := run(t, "discover", "--manifest", mpath, "--repo", co, "--backup", "nofile"); code != 1 || !strings.Contains(errs, "<workspace>=<file>") {
+		t.Fatalf("bad --backup: exit %d %s", code, errs)
+	}
+}

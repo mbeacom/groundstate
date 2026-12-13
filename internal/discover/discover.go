@@ -41,9 +41,14 @@ type Backup struct {
 	File     string         `json:"file"` // absolute path
 	SHA256   string         `json:"sha256"`
 	ModTime  time.Time      `json:"modTime"`
+	Kind     state.Kind     `json:"kind"`
 	Snapshot state.Snapshot `json:"snapshot"`
-	// Problem is "encrypted" or "unusable" when Snapshot is incomplete.
-	Problem string `json:"problem,omitempty"`
+	// Names are the workspace names this file may belong to, most
+	// specific first: the file-name stem, then each parent directory up to
+	// the backups root. Build attributes the file to the first name a
+	// scanned directory binds. An explicit --backup gives exactly one.
+	Names    []string `json:"names,omitempty"`
+	Explicit bool     `json:"explicit,omitempty"`
 }
 
 // Skipped is an input that produced no workspace, with why.
@@ -58,15 +63,18 @@ type Candidate struct {
 	Name      string             `json:"name"`
 	Strategy  manifest.Strategy  `json:"strategy"`
 	Backup    *Backup            `json:"backup,omitempty"`
-	Warnings  []string           `json:"warnings,omitempty"`
+	// Considered are every backup attributed to this workspace.
+	Considered []Backup `json:"considered,omitempty"`
+	Warnings   []string `json:"warnings,omitempty"`
 }
 
 // Report is the result of Build.
 type Report struct {
 	Candidates []Candidate `json:"candidates"`
 	Skipped    []Skipped   `json:"skipped,omitempty"`
-	// Orphans are backups no scanned directory binds: VCS-driven
-	// workspaces (no cloud block in config) or repos not scanned.
+	// Orphans are backup files no scanned directory binds: VCS-driven
+	// workspaces (no cloud block in config), repos not scanned, or files
+	// named by ID with no workspace directory above them.
 	Orphans []string `json:"orphanBackups,omitempty"`
 }
 
@@ -116,53 +124,106 @@ func ScanRepo(checkout, repo string) ([]Config, []Skipped, error) {
 
 var wsNameRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,89}$`)
 
-// ScanBackups reads dir (not recursively). A file belongs to workspace W
-// when it is named W.tfstate or W.<anything>.tfstate; workspace names have
-// no dots, so the text before the first dot is the name.
-func ScanBackups(dir string) (map[string][]Backup, []Skipped, error) {
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return nil, nil, err
-	}
-	out := map[string][]Backup{}
+// MaxBackupSize bounds the files ScanBackups reads.
+const MaxBackupSize = 1 << 30
+
+// generic file names say nothing about the workspace.
+var genericName = regexp.MustCompile(`^(terraform\.tfstate(\.backup)?|errored\.tfstate|sv-[A-Za-z0-9]+(\.tfstate|\.json)?|state(\.json)?)$`)
+
+// ScanBackups walks dir recursively (not following symlinks) and reads
+// every *.tfstate, *.tfstate.backup and *.json file, classifying it by
+// content. Backend records and API responses are skipped with a reason;
+// other JSON that isn't state is ignored.
+func ScanBackups(dir string) ([]Backup, []Skipped, error) {
+	var out []Backup
 	var skipped []Skipped
-	for _, e := range entries {
-		name := e.Name()
-		if !strings.HasSuffix(name, ".tfstate") {
-			continue
-		}
-		if !e.Type().IsRegular() {
-			skipped = append(skipped, Skipped{name, "not a regular file"})
-			continue
-		}
-		ws := strings.SplitN(name, ".", 2)[0]
-		if !wsNameRE.MatchString(ws) {
-			skipped = append(skipped, Skipped{name, "file name does not start with a valid workspace name"})
-			continue
-		}
-		p := filepath.Join(dir, name)
-		raw, err := os.ReadFile(p)
+	err := filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
-			return nil, nil, err
+			return err
 		}
-		info, err := e.Info()
+		rel, _ := filepath.Rel(dir, p)
+		if d.IsDir() {
+			if p != dir && d.Type()&fs.ModeSymlink != 0 {
+				return filepath.SkipDir
+			}
+			// Provider binaries and module copies are never state.
+			if (d.Name() == "providers" || d.Name() == "modules") && filepath.Base(filepath.Dir(p)) == ".terraform" {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		name := d.Name()
+		isJSON := strings.HasSuffix(name, ".json")
+		if !strings.HasSuffix(name, ".tfstate") && !strings.HasSuffix(name, ".tfstate.backup") && !isJSON {
+			return nil
+		}
+		if !d.Type().IsRegular() {
+			skipped = append(skipped, Skipped{rel, "not a regular file"})
+			return nil
+		}
+		info, err := d.Info()
 		if err != nil {
-			return nil, nil, err
+			return err
 		}
-		abs, _ := filepath.Abs(p)
-		sum := sha256.Sum256(raw)
-		b := Backup{File: abs, SHA256: hex.EncodeToString(sum[:]), ModTime: info.ModTime().UTC()}
-		snap, err := state.Inspect(raw)
-		b.Snapshot = snap
-		switch {
-		case errors.Is(err, state.ErrEncrypted):
-			b.Problem = "encrypted"
-		case err != nil:
-			b.Problem = "unusable"
+		if info.Size() > MaxBackupSize {
+			skipped = append(skipped, Skipped{rel, "larger than 1 GiB; pass it with --backup if it is state"})
+			return nil
 		}
-		out[ws] = append(out[ws], b)
+		b, err := ReadBackup(p)
+		if err != nil {
+			return err
+		}
+		switch b.Kind {
+		case state.KindBackendConfig, state.KindAPIResponse:
+			skipped = append(skipped, Skipped{rel, b.Kind.Explain()})
+			return nil
+		case state.KindUnknown:
+			// Other JSON is ignored. A corrupt *.tfstate stays attributed,
+			// so its workspace is deferred rather than looking backup-less.
+			if isJSON {
+				return nil
+			}
+		}
+		b.Names = candidateNames(rel)
+		out = append(out, b)
+		return nil
+	})
+	return out, skipped, err
+}
+
+// ReadBackup reads and classifies one file.
+func ReadBackup(p string) (Backup, error) {
+	raw, err := os.ReadFile(p)
+	if err != nil {
+		return Backup{}, err
 	}
-	return out, skipped, nil
+	info, err := os.Stat(p)
+	if err != nil {
+		return Backup{}, err
+	}
+	abs, _ := filepath.Abs(p)
+	sum := sha256.Sum256(raw)
+	kind, snap := state.Classify(raw)
+	return Backup{File: abs, SHA256: hex.EncodeToString(sum[:]), ModTime: info.ModTime().UTC(), Kind: kind, Snapshot: snap}, nil
+}
+
+// candidateNames lists possible workspace names for a path relative to
+// the backups root: the file-name stem (unless the name is generic), then
+// each parent directory, nearest first. Workspace names hold no dots.
+func candidateNames(rel string) []string {
+	var names []string
+	base := filepath.Base(rel)
+	if !genericName.MatchString(base) {
+		if stem := strings.SplitN(base, ".", 2)[0]; wsNameRE.MatchString(stem) {
+			names = append(names, stem)
+		}
+	}
+	for d := filepath.Dir(rel); d != "." && d != string(filepath.Separator); d = filepath.Dir(d) {
+		if n := filepath.Base(d); wsNameRE.MatchString(n) {
+			names = append(names, n)
+		}
+	}
+	return names
 }
 
 // Build joins configs and backups into candidates. manifestDir decides
@@ -170,8 +231,27 @@ func ScanBackups(dir string) (map[string][]Backup, []Skipped, error) {
 // manifest's pinned engine, for the writer-version warning. existing are
 // the manifest's workspaces: a candidate whose derived container/key is
 // already used by another workspace (or an earlier candidate) is skipped.
-func Build(configs []Config, backups map[string][]Backup, manifestDir, engineVersion string, existing []manifest.Workspace) Report {
+func Build(configs []Config, all []Backup, manifestDir, engineVersion string, existing []manifest.Workspace) Report {
 	var r Report
+	bound := map[string]bool{}
+	for _, c := range configs {
+		bound[c.Binding.Workspace] = true
+	}
+	backups := map[string][]Backup{}
+	for _, b := range all {
+		ws := ""
+		for _, n := range b.Names {
+			if bound[n] {
+				ws = n
+				break
+			}
+		}
+		if ws == "" {
+			r.Orphans = append(r.Orphans, b.File)
+			continue
+		}
+		backups[ws] = append(backups[ws], b)
+	}
 	blobs := map[string]string{}
 	for _, w := range existing {
 		if w.Strategy != manifest.StrategyDefer {
@@ -205,6 +285,7 @@ func Build(configs []Config, backups map[string][]Backup, manifestDir, engineVer
 		cand := Candidate{Name: name}
 		w := manifest.Workspace{Name: name, Repo: c.Repo, Path: c.Path, Container: containerName(name), Key: DefaultKey,
 			Status: manifest.Status{Phase: manifest.PhaseDiscovered}}
+		cand.Considered = backups[name]
 		chosen, strategy, warns := choose(backups[name], engineVersion)
 		w.Strategy, cand.Strategy, cand.Warnings = strategy, strategy, warns
 		if chosen != nil {
@@ -238,11 +319,6 @@ func Build(configs []Config, backups map[string][]Backup, manifestDir, engineVer
 			}
 		}
 	}
-	for ws := range backups {
-		if _, ok := byName[ws]; !ok {
-			r.Orphans = append(r.Orphans, ws)
-		}
-	}
 	sort.Strings(r.Orphans)
 	return r
 }
@@ -254,18 +330,32 @@ func choose(bs []Backup, engineVersion string) (*Backup, manifest.Strategy, []st
 	}
 	var usable []Backup
 	var warns []string
+	jsonOnly, encrypted := false, false
 	for _, b := range bs {
-		switch b.Problem {
-		case "encrypted":
-			warns = append(warns, filepath.Base(b.File)+" is OpenTofu-encrypted; groundstate cannot read it, decrypt it outside groundstate")
-		case "unusable":
-			warns = append(warns, filepath.Base(b.File)+" is not a usable state file")
-		default:
+		switch b.Kind {
+		case state.KindState:
 			usable = append(usable, b)
+			if filepath.Base(b.File) == "errored.tfstate" {
+				warns = append(warns, "errored.tfstate was written when Terraform could not save state to its backend; it may be newer than HCP's last copy")
+			}
+		case state.KindJSONState:
+			jsonOnly = true
+			warns = append(warns, filepath.Base(b.File)+": "+b.Kind.Explain())
+		case state.KindEncrypted:
+			encrypted = true
+			warns = append(warns, filepath.Base(b.File)+": "+b.Kind.Explain())
+		default:
+			warns = append(warns, filepath.Base(b.File)+": "+b.Kind.Explain())
 		}
 	}
 	if len(usable) == 0 {
-		return nil, manifest.StrategyDefer, append(warns, "no usable backup; decrypt or repair one outside groundstate, or reconstruct")
+		if encrypted {
+			return nil, manifest.StrategyDefer, append(warns, "no pushable backup; decrypt one outside groundstate, or reconstruct")
+		}
+		if jsonOnly {
+			return nil, manifest.StrategyReconstruct, append(warns, "only a JSON export exists; reconstruct (its addresses and IDs can guide matching)")
+		}
+		return nil, manifest.StrategyDefer, append(warns, "no usable backup; repair one outside groundstate, or reconstruct")
 	}
 	lineages := map[string]bool{}
 	for _, b := range usable {

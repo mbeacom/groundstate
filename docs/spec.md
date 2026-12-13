@@ -320,7 +320,18 @@ After a push, `move` re-pulls the state and checks the following before recordin
 - an HCP workspace bound by more than one directory
 - a workspace name that is not a valid manifest name
 
-**Backups.** `--backups` is one directory, not searched recursively. A file belongs to workspace `W` when it is named `W.tfstate` or `W.<anything>.tfstate`; workspace names hold no dots. Each is reduced to metadata (lineage, serial, writer version, resource count, payload hash, file SHA-256 and mtime); no values are kept.
+**Backups.** `--backups` is searched recursively, without following symlinks or entering `.terraform/providers` and `.terraform/modules`. Every `*.tfstate`, `*.tfstate.backup` and `*.json` file is read and classified by **content**, not name (`state.Classify`; real-engine fixtures for each kind):
+
+| Kind | Examples | Use |
+|---|---|---|
+| `state` | `state pull` output, HCP `hosted-state-download-url`, `terraform.tfstate(.backup)`, `errored.tfstate` | pushable by `move` |
+| `json-state` | `show -json`, HCP `hosted-json-state-download-url` | no lineage or serial, so never pushable; the workspace is proposed for `reconstruct` |
+| `encrypted` | OpenTofu state encryption | not readable; `defer` |
+| `backend-config` | `.terraform/terraform.tfstate` | skipped: backend settings, not state |
+| `api-response` | a saved HCP/TFE API document | skipped; it may hold signed download URLs, so it is never echoed |
+| unknown | corrupt `*.tfstate` | kept, so its workspace is `defer`red rather than looking backup-less; other unknown JSON is ignored |
+
+A file's candidate workspace names are its file-name stem (`W.tfstate`, `W.<anything>.tfstate`, `W.json`), unless the name is generic (`terraform.tfstate`, `errored.tfstate`, `sv-<id>`, `state.json`), then each parent directory, nearest first. It belongs to the first candidate that a scanned directory binds. So `backups/W/sv-….tfstate`, `backups/W/2026-12-01/terraform.tfstate` and `terraform.tfstate.d/W/terraform.tfstate` all attribute to `W`. `--backup W=<file>` maps one file explicitly, replacing any name-based match. Each file is reduced to metadata (kind, lineage, serial, writer version, resource count, payload hash, file SHA-256 and mtime); no values are kept.
 
 **Strategy proposal** (the operator, or `plan`, may change it):
 
@@ -330,15 +341,19 @@ After a push, `move` re-pulls the state and checks the following before recordin
 | one lineage; highest serial unique | `move` from that file (`backup://` inside the manifest dir, else `file://`) |
 | lineages disagree | `defer`: a human picks one |
 | highest serial appears twice with different content | `defer` |
-| only encrypted (OpenTofu state encryption) or unusable files | `defer`: decrypt outside groundstate, or reconstruct |
+| only a JSON export | `reconstruct` (the export's addresses and IDs can guide matching later) |
+| only encrypted (OpenTofu state encryption) or unusable files | `defer`: decrypt or repair outside groundstate, or reconstruct |
 
 Warnings, which don't change the proposal:
 - the backup's writer version is newer than the pinned engine (`move` would block)
 - the backup is empty
 - two workspaces' chosen backups share a lineage (one is a copy)
-- an encrypted or unusable file sat beside a usable one
+- an encrypted, unusable or JSON-export file sat beside a usable one
+- the chosen file is `errored.tfstate`, which Terraform writes when it can't save state to its backend, so it may be newer than HCP's last copy
 
-Backups no scanned directory binds are listed as **orphans**: VCS-driven workspaces with no `cloud` block, or repos not scanned.
+Backup files that no scanned directory binds are listed as **orphans**: VCS-driven workspaces with no `cloud` block, repos not scanned, or files named by ID with no workspace directory above them (use `--backup`).
+
+Not readable by groundstate: a **Terraform Enterprise backup blob** (`/_backup/api/v1/backup`). It is encrypted with the operator's password in an undocumented format and can only be restored into a new TFE installation, from which state can then be pulled.
 
 groundstate reads only the lineage and serial of an encrypted file and never decrypts state. `move` blocks on an encrypted source; decryption support waits on ADR-0006 item 3.
 
