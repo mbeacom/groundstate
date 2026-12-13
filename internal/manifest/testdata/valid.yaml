@@ -1,0 +1,58 @@
+apiVersion: groundstate.dev/v1alpha1
+kind: Migration
+metadata:
+  name: fsi-platform
+engine:
+  name: terraform
+  version: 1.13.3
+source:
+  type: hcp
+  organization: contoso
+  hostname: app.terraform.io
+target:
+  backend:
+    subscriptionId: 00000000-0000-0000-0000-000000000000
+    resourceGroup: rg-tfstate-prod
+    storageAccount: sttfstateprod001
+  pipeline: github-actions
+  identity:
+    type: federated
+    tenantId: 00000000-0000-0000-0000-000000000000
+    clientId: 00000000-0000-0000-0000-000000000000
+workspaces:
+  - name: payments-core-prod
+    repo: github.com/contoso/payments-core
+    path: infra/prod
+    strategy: move
+    stateSource: backup://backups/payments-core-prod.tfstate
+    container: payments-core
+    key: prod.terraform.tfstate
+    status:
+      phase: verified
+      updatedAt: "2026-12-14T15:02:11Z"
+      plan:
+        classification: clean
+        imports: 0
+        blocking: 0
+      evidence: evidence/payments-core-prod/2026-12-14T15-02Z.json
+  - name: ledger-prod
+    repo: github.com/contoso/ledger
+    path: infra/prod
+    strategy: reconstruct
+    container: ledger
+    key: prod.terraform.tfstate
+    engine:
+      name: tofu
+      version: 1.13.11
+    scope:
+      resourceGroups:
+        - rg-ledger-prod
+    status:
+      phase: blocked
+      lastGoodPhase: targeted
+      reason: 2 ambiguous matches need a human
+unsupported:
+  - workspace: payments-core-prod
+    kind: sentinel-policy
+    name: require-tags
+    note: reported only; no automatic translation

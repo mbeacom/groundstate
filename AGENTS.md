@@ -6,7 +6,7 @@ A Go CLI (planned) plus a manual playbook for exiting HCP Terraform onto plain A
 
 ## Current phase
 
-Docs-first (M0). Iterate on the playbook and spec before writing code. The M1 spike scope is in `docs/spec.md` §8.
+M1 spike (scope in `docs/spec.md` §8). M0 (playbook, spec, ADRs) is merged. ADRs 0002, 0003, 0004, 0006 and 0007 are still `proposed`: code built on them must say so in its PR, and must not get ahead of a decision that hasn't been ratified.
 
 ## Decisions (adrkit, see ADR-0001)
 
