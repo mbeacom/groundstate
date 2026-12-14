@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,6 +14,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/mbeacom/groundstate/internal/config"
+	"github.com/mbeacom/groundstate/internal/engine"
 	"github.com/mbeacom/groundstate/internal/evidence"
 	"github.com/mbeacom/groundstate/internal/manifest"
 	"github.com/mbeacom/groundstate/internal/reconstruct"
@@ -37,6 +39,33 @@ type ReconstructEvidence struct {
 	File             string             `json:"file,omitempty"`
 	Counts           map[string]int     `json:"counts"`
 	Result           reconstruct.Result `json:"result"`
+	Apply            *ApplyEvidence     `json:"apply,omitempty"`
+}
+
+// ApplyEvidence records an --apply-imports run: addresses, IDs,
+// classifications and engine stages. Never state values or engine output.
+type ApplyEvidence struct {
+	Engine struct {
+		Name    string `json:"name"`
+		Version string `json:"version"`
+	} `json:"engine"`
+	ClientID string          `json:"clientId,omitempty"`
+	Backend  *engine.Backend `json:"backend,omitempty"`
+	// InState are the root-module addresses already in the target state.
+	InState     []string                `json:"inState"`
+	StateNotes  []string                `json:"stateNotes,omitempty"`
+	Pending     []reconstruct.Unmatched `json:"pending"`
+	Run         *verify.ApplyResult     `json:"run,omitempty"`
+	FailedStage string                  `json:"failedStage,omitempty"`
+	Reason      string                  `json:"reason"`
+	// LeftChanged lists paths the run left changed in the checkout (for
+	// example a .terraform.lock.hcl that init created), for review.
+	LeftChanged []string `json:"leftChanged,omitempty"`
+}
+
+// applierFactory builds the engine for --apply-imports; tests replace it.
+var applierFactory = func(dir, execPath string, out io.Writer) (engine.Applier, error) {
+	return engine.New(dir, execPath, out)
 }
 
 // reconstructLister builds the live-resource lister; tests replace it.
@@ -53,6 +82,9 @@ type reconstructOpts struct {
 	checkout     string
 	subscription string
 	dryRun       bool
+	apply        bool
+	enginePath   string
+	showEngine   bool
 }
 
 func newReconstructCmd(g *globals) *cobra.Command {
@@ -63,11 +95,16 @@ func newReconstructCmd(g *globals) *cobra.Command {
 		Long: "For a workspace with no state copy: reads the config at <checkout>/<path>, lists live\n" +
 			"resources in the workspace's scope.resourceGroups with Azure Resource Graph (read-only),\n" +
 			"matches them (spec §5) and writes " + reconstruct.ImportsFile + " with an import block per match.\n" +
-			"Inferred matches are written commented out. It never writes resource config, never\n" +
-			"imports or applies, and never scans outside the listed resource groups.\n\n" +
+			"Inferred matches are written commented out. It never writes resource config and never\n" +
+			"scans outside the listed resource groups. Without --apply-imports it never imports.\n\n" +
+			"--apply-imports applies the committed imports file to the target backend (spec §5): the\n" +
+			"file must equal what reconstruct generates now, the target state settles what still needs\n" +
+			"a human, and only an import-only plan is applied, followed by a re-plan that must be clean.\n" +
+			"Then the workspace is reconstructed.\n\n" +
 			"The checkout must be a clean git work tree under that path. Anything that needs a human\n" +
 			"(ambiguous, missing, inferred, gaps) records the workspace as blocked.\n\n" +
-			"Exit codes: 0 every address matched, 1 tool error, 3 a workspace blocked.",
+			"Exit codes: 0 every address matched (with --apply-imports: reconstructed), 1 tool error,\n" +
+			"2 a workspace failed (--apply-imports only), 3 a workspace blocked.",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error { return runReconstruct(cmd.Context(), cmd, g, o) },
 	}
@@ -76,6 +113,9 @@ func newReconstructCmd(g *globals) *cobra.Command {
 	f.StringVar(&o.checkout, "checkout", "", "local clone of the workspaces' repo (required)")
 	f.StringVar(&o.subscription, "subscription", "", "subscription holding the workspaces' resource groups, when scope.subscription is not set (must agree with it when it is; the backend's subscription is never assumed)")
 	f.BoolVar(&o.dryRun, "dry-run", false, "print the imports file and the report; write nothing")
+	f.BoolVar(&o.apply, "apply-imports", false, "apply the committed imports file to the target backend: only an import-only plan is applied, then a clean re-plan is required (spec §5)")
+	f.StringVar(&o.enginePath, "engine-path", "", "with --apply-imports: engine binary to use instead of searching PATH")
+	f.BoolVar(&o.showEngine, "show-engine-output", false, "with --apply-imports: stream engine output to stderr (may include sensitive values)")
 	return cmd
 }
 
@@ -88,6 +128,12 @@ func runReconstruct(ctx context.Context, cmd *cobra.Command, g *globals, o *reco
 	}
 	if o.checkout == "" {
 		return toolErr("--checkout is required")
+	}
+	if o.apply && o.dryRun {
+		return toolErr("--apply-imports and --dry-run are exclusive")
+	}
+	if !o.apply && (o.enginePath != "" || o.showEngine) {
+		return toolErr("--engine-path and --show-engine-output need --apply-imports")
 	}
 	unlock, err := manifest.Lock(g.manifest)
 	if err != nil {
@@ -106,6 +152,8 @@ func runReconstruct(ctx context.Context, cmd *cobra.Command, g *globals, o *reco
 		scope reconstruct.Scope
 		from  string
 		res   config.Resources
+		eng   manifest.Engine
+		path  string
 	}
 	var jobs []job
 	seen := map[string]bool{}
@@ -144,11 +192,28 @@ func runReconstruct(ctx context.Context, cmd *cobra.Command, g *globals, o *reco
 		if fi, err := os.Stat(dir); err != nil || !fi.IsDir() {
 			return toolErr("workspace %q: %s is not a directory", name, dir)
 		}
+		var eng manifest.Engine
+		var enginePath string
+		if o.apply {
+			// A leftover override of ours (a killed run) goes first: it would
+			// otherwise read as an override file and dirty the tree.
+			if err := removeStaleOverride(dir); err != nil {
+				return toolErr("workspace %q: %v", name, err)
+			}
+			// Apply only what was reviewed: the whole module is committed.
+			if err := requireCleanGit(ctx, dir); err != nil {
+				return toolErr("workspace %q: %w", name, err)
+			}
+			eng = m.EngineFor(ws)
+			if enginePath, err = resolveEngine(ctx, eng, o.enginePath); err != nil {
+				return toolErr("workspace %q: %w", name, err)
+			}
+		}
 		res, err := config.ManagedResources(dir)
 		if err != nil {
 			return toolErr("workspace %q: read config: %v", name, err)
 		}
-		jobs = append(jobs, job{ws, dir, scope, from, res})
+		jobs = append(jobs, job{ws, dir, scope, from, res, eng, enginePath})
 	}
 
 	lister, err := reconstructLister()
@@ -182,13 +247,23 @@ func runReconstruct(ctx context.Context, cmd *cobra.Command, g *globals, o *reco
 		r.Incomplete = append(r.Incomplete, reconstruct.NotEnumerated)
 		content := reconstruct.Render(r)
 		counts := r.Counts()
-		needsHuman := counts["inferred"]+counts["ambiguous"]+counts["missing"]+counts["gaps"] > 0
+		needsHuman := len(r.Pending(nil)) > 0
 		reason := fmt.Sprintf("%d matched (%d confirmed), %d inferred, %d ambiguous, %d missing, %d gaps, %d resolved by your imports, %d excluded, %d orphans",
 			counts["matched"], counts["confirmed"], counts["inferred"], counts["ambiguous"], counts["missing"], counts["gaps"], counts["resolved"], counts["excluded"], counts["orphans"])
 
 		if o.dryRun {
 			fmt.Fprintf(out, "%s: %s\n--- %s\n%s", j.ws.Name, reason, reconstruct.ImportsFile, content)
 			printReport(out, r)
+			continue
+		}
+		if o.apply {
+			ph, oc, err := reconstructApply(ctx, cmd, g, o, m, root, j.ws, j.dir, j.eng, j.path, r, content, counts, ReconstructEvidence{
+				Subscription: j.scope.Subscription, SubscriptionFrom: j.from, Scope: j.scope.ResourceGroups})
+			if err != nil {
+				return err
+			}
+			results = append(results, wsResult{Name: j.ws.Name, Phase: ph, Evidence: j.ws.Status.Evidence, Reason: j.ws.Status.Reason, Blocking: []string{}})
+			outcomes = append(outcomes, oc)
 			continue
 		}
 

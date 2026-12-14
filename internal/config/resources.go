@@ -357,3 +357,31 @@ func isOverride(n string) bool {
 	base := strings.TrimSuffix(strings.TrimSuffix(n, ".json"), ".tf")
 	return (strings.HasSuffix(n, ".tf") || strings.HasSuffix(n, ".tf.json")) && (base == "override" || strings.HasSuffix(base, "_override"))
 }
+
+// InstanceAddress renders a root-module resource instance address exactly
+// as ManagedResources does: key is nil (no count/for_each), a whole number
+// (count) or a string (for_each, HCL-quoted). ok is false for anything else.
+func InstanceAddress(typ, name string, key any) (string, bool) {
+	addr := typ + "." + name
+	switch k := key.(type) {
+	case nil:
+		return addr, true
+	case float64:
+		if k < 0 || k != float64(int64(k)) {
+			return "", false
+		}
+		return addr + "[" + strconv.FormatInt(int64(k), 10) + "]", true
+	case int:
+		if k < 0 {
+			return "", false
+		}
+		return addr + "[" + strconv.Itoa(k) + "]", true
+	case string:
+		q, ok := hclQuote(k)
+		if !ok {
+			return "", false
+		}
+		return addr + "[" + q + "]", true
+	}
+	return "", false
+}
