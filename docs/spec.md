@@ -152,7 +152,7 @@ All commands support `--manifest`, `--dry-run`, `--output json|table`, and `--wo
 | `plan` | manifest | manifest (strategy, container/key, scope defaults), human report | Picks `move` when a state source exists, otherwise `reconstruct`. |
 | `target` | manifest | Azure resources; pipeline files; federated credentials | Emits Terraform/Bicep for the backend rather than calling ARM directly by default (`--apply` to provision). |
 | `move` | state source | target blob | Validates lineage/serial/version per §4.2; refuses to overwrite a newer serial without `--force`. |
-| `reconstruct` | Azure (Resource Graph + aztft type mapping) + repo config | `groundstate_imports.tf` per workspace | Generates import blocks mapped to existing config addresses, per §5; never writes resource config, imports or applies. |
+| `reconstruct` | Azure (Resource Graph + aztft type mapping) + repo config | `groundstate_imports.tf` per workspace | Generates import blocks mapped to existing config addresses, per §5; never writes resource config. Imports only with `--apply-imports`, and only an import-only plan (§5 step 6). |
 | `rewrite` | repo | working-tree edit (M1); branch + PR later | `rewrite --workspace <name> --checkout <clone>`: HCL rewrite preserving comments/formatting, per §4.3. |
 | `verify` | target | evidence pack | `verify run --workspace <name> --checkout <clone>` runs `init -reconfigure`, `plan -out`, and `show -json` in `<clone>/<path>`; classifies per §4.1. Zero changes are required to reach `verified`. `verify classify <plan.json>` classifies offline and changes nothing. |
 | `secrets inventory` | repo config, tfvars, state source | evidence only | Names-only inventory and rotation report, per §4.5 (ADR-0008, proposed). |
@@ -487,7 +487,24 @@ Builds on proposed [ADR-0007](adr/0007-azure-type-mapping-via-aztft.md). `ground
      Anything else is commented out again, with the reason. Commit your edit first: the re-run rewrites the marker, which needs a clean tree.
    - **"Resolved in the latest state"** (an address already in the target backend's state) comes with `--apply-imports`, which reads that state.
 5. **Emit** `groundstate_imports.tf`: only `import` blocks, each preceded by its rule. Inferred matches are commented out. Import IDs are quoted by hclwrite, so `${` can't become a template. The file starts with a marker, and a file without the marker is never overwritten. Re-running with the same result writes nothing.
-6. Run `plan`. Success is imports only, with zero changes.
+6. **Apply** with `reconstruct --apply-imports` (ADR-0004 invariant 2, proposed). In order:
+   1. **Only reviewed content.** The module must be a clean git tree, and the committed `groundstate_imports.tf` must equal what reconstruct generates now. Otherwise run reconstruct without the flag, review, and commit.
+   2. **Bind the target.** The phase order puts `reconstructed` before `rewritten`, so the committed backend is still `cloud {}`. groundstate writes `groundstate_backend_override.tf` with the manifest's azurerm backend for the run and removes it afterwards; a stale one carrying its marker is removed first, and a foreign file of that name is refused. Both engines let an override's backend replace a `cloud {}` block (verified on Terraform 1.13.3 and OpenTofu 1.13.11). Init must bind exactly the target (§4.1 backend check), or the workspace fails before any plan.
+   3. **Latest state wins.** The target state is read for root-module addresses and their `id` only.
+      - An address already in state needs no human, whatever its rule. That covers gaps such as `random_password`, and for an unexpanded block any instance under it.
+      - A match whose address is in state under a **different** ID blocks. Both engines silently ignore an import block for an address they already manage, even with another ID (verified on both), so the mismatch would otherwise go unseen.
+      - Anything still pending → `blocked`, and nothing is planned.
+   4. **Apply only the classified plan.** Plan to a private file and classify it (§4.1).
+      - `clean`: already done, nothing applied.
+      - `import-only`: apply **that file** (`apply <planfile>`, lock held). No re-plan comes between classify and apply, and both engines reject a saved plan whose state has since changed ("Saved plan is stale", verified).
+      - Anything else, including a `create` from a gap or an excluded address: `failed`, nothing applied.
+   5. **Re-plan; it must be `clean`.** Then the workspace is `reconstructed`. An apply that left a diff, or a failed apply, is `failed`. State may then hold some imports, and a re-run picks them up through step 3.
+   6. **Report leftovers.** Paths left changed are listed for review, typically a `.terraform.lock.hcl` that init created. The next command that needs a clean tree (`rewrite`, or another apply) refuses until it is committed or discarded.
+   7. **Plain re-runs.** A plain `reconstruct` (no flag) can't read the target state, so it refuses a `reconstructed` workspace. After a `failed` apply, a clean plain run returns the workspace to its last good phase.
+
+   The override is [ADR-0009](adr/0009-bind-the-target-backend-for-import-with-a-temporary-override-file-before-rewrite.md) (proposed). The alternative is reordering the phases so `rewrite` runs first.
+
+   Evidence holds addresses, IDs, classifications and engine stages, never state values or engine output.
 
 **Sandbox run (2026-12-13, Terraform 1.13.3, azurerm ~> 4.0, deleted afterwards).** The sandbox had:
 - a resource group
@@ -506,6 +523,11 @@ Results:
 - `plan`: after the same `default_outbound_access_enabled` drift in the sandbox config was fixed, **`import-only`, 6 imports, 0 blocking**.
 - Paging with page size 1 returned the same 5 rows as the default, and the subnet counts matched.
 - First live query: Resource Graph rejected `kind = ''`, because `kind` is a KQL keyword. It now uses `['kind'] = ''`, pinned by a test.
+
+**Apply sandbox run (2026-12-14, both engines, deleted afterwards).** The config had a `cloud {}` block, a group, a VNet with subnet `app`, and an identity. The state went to a separate storage account with shared keys off.
+- Terraform 1.13.3 and OpenTofu 1.13.11, each: `reconstruct` 4 of 4 → commit → `--apply-imports`: **4 imports applied; re-plan clean**, `reconstructed`, override removed, new lock file reported.
+- An immediate re-run: "no imports pending", nothing applied. Then `rewrite` → `verify run` → **`verified`**. The target state held exactly the 4 addresses.
+- Negative run (subnet config missing `default_outbound_access_enabled`): **`failed`, `azurerm_subnet.app: update`, nothing applied**. The target state held 0 resources.
 
 **Corpus** (`internal/reconstruct/match_test.go`): 18 cases, a config-fixture end-to-end test, and render tests. Each safety rule was mutation-checked against it:
 - one-to-one matching

@@ -238,3 +238,29 @@ func TestInvariant5_ExecStatePushLocksAndNeverForces(t *testing.T) {
 		t.Fatalf("saw %d push commands in log: %v", pushes, log.lines)
 	}
 }
+
+// Apply refuses anything but a regular file before running the engine:
+// with a stand-in binary that always succeeds, a directory or missing path
+// must still fail at StageApply.
+func TestExecApplyRefusesNonPlanFiles(t *testing.T) {
+	ok, err := exec.LookPath("true")
+	if err != nil {
+		t.Skip("no true binary")
+	}
+	dir := t.TempDir()
+	x, err := New(dir, ok, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{dir, filepath.Join(dir, "missing.tfplan"), ""} {
+		var ee *Error
+		if err := x.Apply(context.Background(), p); !errors.As(err, &ee) || ee.Stage != StageApply {
+			t.Fatalf("Apply(%q) = %v", p, err)
+		}
+	}
+	pf := filepath.Join(dir, "p.tfplan")
+	os.WriteFile(pf, []byte("x"), 0o600)
+	if err := x.Apply(context.Background(), pf); err != nil {
+		t.Fatalf("a regular file should reach the engine: %v", err)
+	}
+}

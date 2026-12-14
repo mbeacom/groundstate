@@ -1,8 +1,9 @@
 // Package engine runs the pinned Terraform or OpenTofu binary (ADR-0006).
 //
-// It is the only package that executes an engine. It never runs `apply` or
-// `state push`; those arrive later behind their own invariant tests
-// (ADR-0004 invariants 2 and 5).
+// It is the only package that executes an engine. It runs `state push` only
+// through StatePush (ADR-0004 invariant 5) and `apply` only through Apply,
+// which takes a saved plan file and nothing else: the caller must have
+// classified that exact file import-only (invariant 2; see verify.ApplyImports).
 //
 // Engine stderr can quote configuration and attribute values, so errors from
 // this package keep the engine's output out of Error(): callers persist the
@@ -14,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
 	"strings"
 
@@ -27,11 +29,12 @@ import (
 type Stage string
 
 const (
-	StageInit Stage = "init"
-	StagePlan Stage = "plan"
-	StageShow Stage = "show"
-	StagePull Stage = "state pull"
-	StagePush Stage = "state push"
+	StageInit  Stage = "init"
+	StagePlan  Stage = "plan"
+	StageShow  Stage = "show"
+	StagePull  Stage = "state pull"
+	StagePush  Stage = "state push"
+	StageApply Stage = "apply"
 )
 
 // Error is a failed engine step. Error() is safe to persist; Detail is not.
@@ -55,6 +58,15 @@ type Runner interface {
 	ShowPlan(ctx context.Context, planFile string) (*tfjson.Plan, error)
 	// Backend reports the backend the directory is bound to after Init.
 	Backend() (Backend, error)
+}
+
+// Applier is what `reconstruct --apply-imports` needs: the verify steps,
+// a state read, and applying a saved plan.
+type Applier interface {
+	Runner
+	StatePull(ctx context.Context) ([]byte, error)
+	// Apply applies the saved plan at planFile, and only that plan.
+	Apply(ctx context.Context, planFile string) error
 }
 
 // Resolve finds the binary for e and checks it reports exactly e.Version.
@@ -168,6 +180,22 @@ func (x *Exec) StatePull(ctx context.Context) ([]byte, error) {
 		return nil, &Error{Stage: StagePull, Detail: err}
 	}
 	return []byte(out), nil
+}
+
+// Apply applies a saved plan file. It refuses anything that is not a
+// regular file, so it can never fall back to planning and applying a
+// directory's config. The engine rejects a plan made against a state that
+// has since changed ("Saved plan is stale", both engines). The lock is
+// taken explicitly.
+func (x *Exec) Apply(ctx context.Context, planFile string) error {
+	fi, err := os.Stat(planFile)
+	if err != nil || !fi.Mode().IsRegular() {
+		return &Error{Stage: StageApply, Detail: fmt.Errorf("%q is not a saved plan file", planFile)}
+	}
+	if err := x.tf.Apply(ctx, tfexec.DirOrPlan(planFile), tfexec.Lock(true), tfexec.LockTimeout("5m")); err != nil {
+		return &Error{Stage: StageApply, Detail: err}
+	}
+	return nil
 }
 
 // StatePush pushes the state file at path. It always takes the backend lock
