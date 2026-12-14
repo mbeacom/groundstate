@@ -176,6 +176,24 @@ func TestMatchCorpus(t *testing.T) {
 			want: outcome{matched: map[string]Rule{"azurerm_linux_web_app.app": RuleNameRG}},
 		},
 		{
+			name: "kind rules out the config's type: never matched",
+			cfg:  []config.ResourceBlock{blk("azurerm_linux_web_app", "app", config.Instance{Name: "app1", ResourceGroup: "rg-a"})},
+			live: []Live{{ID: resID("rg-a", web, "app1"), Name: "app1", ResourceGroup: "rg-a", Kind: "app"}},
+			want: outcome{missing: []string{"azurerm_linux_web_app.app"}, orphans: 1},
+		},
+		{
+			name: "kind confirms the config's type",
+			cfg:  []config.ResourceBlock{blk("azurerm_linux_function_app", "fn", config.Instance{Name: "fn1", ResourceGroup: "rg-a"})},
+			live: []Live{{ID: resID("rg-a", web, "fn1"), Name: "fn1", ResourceGroup: "rg-a", Kind: "functionapp,linux"}},
+			want: outcome{matched: map[string]Rule{"azurerm_linux_function_app.fn": RuleNameRG}},
+		},
+		{
+			name: "VM OS type rules out the config's type",
+			cfg:  []config.ResourceBlock{blk("azurerm_windows_virtual_machine", "vm", config.Instance{Name: "vm1", ResourceGroup: "rg-a"})},
+			live: []Live{{ID: resID("rg-a", "Microsoft.Compute/virtualMachines", "vm1"), Name: "vm1", ResourceGroup: "rg-a", OSType: "Linux"}},
+			want: outcome{missing: []string{"azurerm_windows_virtual_machine.vm"}, orphans: 1},
+		},
+		{
 			name: "non-azurerm resources are gaps; unknown IDs are orphans",
 			cfg:  []config.ResourceBlock{blk("random_password", "db", config.Instance{}), blk("terraform_data", "x", config.Instance{})},
 			live: []Live{{ID: sub + "/resourceGroups/rg/providers/Microsoft.Nope/things/t1", Name: "t1"}},

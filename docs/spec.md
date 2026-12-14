@@ -150,7 +150,7 @@ All commands support `--manifest`, `--dry-run`, `--output json|table`, and `--wo
 | `plan` | manifest | manifest (strategy, container/key, scope defaults), human report | Picks `move` when a state source exists, otherwise `reconstruct`. |
 | `target` | manifest | Azure resources; pipeline files; federated credentials | Emits Terraform/Bicep for the backend rather than calling ARM directly by default (`--apply` to provision). |
 | `move` | state source | target blob | Validates lineage/serial/version per §4.2; refuses to overwrite a newer serial without `--force`. |
-| `reconstruct` | Azure (Resource Graph + aztft type mapping) + repo config | `groundstate_imports.tf` per workspace | Generates import blocks mapped to existing config addresses, per §5; never writes resource config. (Matcher built; command next.) |
+| `reconstruct` | Azure (Resource Graph + aztft type mapping) + repo config | `groundstate_imports.tf` per workspace | Generates import blocks mapped to existing config addresses, per §5; never writes resource config, imports or applies. |
 | `rewrite` | repo | working-tree edit (M1); branch + PR later | `rewrite --workspace <name> --checkout <clone>`: HCL rewrite preserving comments/formatting, per §4.3. |
 | `verify` | target | evidence pack | `verify run --workspace <name> --checkout <clone>` runs `init -reconfigure`, `plan -out`, and `show -json` in `<clone>/<path>`; classifies per §4.1. Zero changes are required to reach `verified`. `verify classify <plan.json>` classifies offline and changes nothing. |
 | `secrets inventory` | repo config, tfvars, state source | evidence only | Names-only inventory and rotation report, per §4.5 (ADR-0008, proposed). |
@@ -414,7 +414,11 @@ Sandbox-checked 2026-12-13, with an app registration (`app.terraform.io` trust a
 
 ## 5. Reconstruct algorithm (v1)
 
-Builds on proposed [ADR-0007](adr/0007-azure-type-mapping-via-aztft.md). Matcher, type mapping and import emitter are in `internal/reconstruct`; the Resource Graph lister and the `reconstruct` command come next, then `--apply-imports` (the one apply ADR-0004 allows) in its own change.
+Builds on proposed [ADR-0007](adr/0007-azure-type-mapping-via-aztft.md). `groundstate reconstruct --workspace <w> --checkout <dir> --subscription <id> [--dry-run]` runs steps 1–4. `--apply-imports`, the one apply ADR-0004 allows, comes in its own change.
+
+- **Scope:** the workspace's `scope.resourceGroups` in `--subscription`. Both are required. An empty scope is refused, never widened, and the backend's subscription is not assumed.
+- **Phase:** generating imports doesn't advance the phase; applying them will. It's valid only where `reconstructed` would be next. Anything that needs a human (ambiguous, missing, inferred, gaps) records `blocked`, with counts in the reason and exit 3.
+- **Writing:** writing the file needs a clean git tree under the workspace path, as for `rewrite`. A re-run with an unchanged result needs neither.
 
 1. **Expected addresses** (`config.ManagedResources`): every managed resource block in the root module, read with `hclsyntax`.
    - `name` and `resource_group_name` are kept only when they evaluate to a literal from config alone. The evaluation can use:
@@ -427,13 +431,20 @@ Builds on proposed [ADR-0007](adr/0007-azure-type-mapping-via-aztft.md). Matcher
    - Child modules, `.tf.json` and `.tofu` files are reported as incomplete.
    - Override files (`override.tf`, `*_override.tf`) are reported as incomplete, and every address they override is left unmatched, because their merge isn't modelled.
    - These are also left unmatched: addresses declared twice, labels that aren't valid identifiers, and `for_each` sets with a null element.
-2. **Type mapping** (`Aztft`): `magodo/aztft` with `allowAPI=false`, so it makes no Azure calls and needs no credentials. Probed on aztft v0.3.0:
+2. **Live resources** (`Graph`, the official `armresourcegraph` client, read-only):
+   - It queries `resources` in the listed groups plus the groups themselves from `resourcecontainers`, paged, and errors on a truncated result.
+   - Resource group names and the subscription ID are validated before they're quoted into KQL.
+   - The `id` column is used verbatim, keeping its casing; it is never rebuilt from the lowercased `resourceGroup` column.
+   - It projects `kind` and VM `osType`. When the ID maps to several types, these rule types in or out: Linux/Windows, web/function/logic app, VM OS. A contradiction is never matched.
+   - Tags are used for matching but never serialised to evidence.
+   - **Not enumerated:** child resources (subnets, storage containers, Key Vault secrets), role assignments and other extension resources. Their addresses show as missing, and the report says why.
+3. **Type mapping** (`Aztft`): `magodo/aztft` with `allowAPI=false`, so it makes no Azure calls and needs no credentials. Probed on aztft v0.3.0:
    - Most IDs map to exactly one type. A storage account maps to `azurerm_storage_account` only: the `…_queue_properties`/`…_table_properties` split needs the API.
    - Web apps and VMs map to several types (Linux/Windows, function/web/logic). The config's type picks among them, and the match carries a note. We expect a wrong pick to show as a replace in `plan`, which `verify` blocks. **Unverified:** not yet run in a sandbox.
    - A type whose import ID needs the API is reported, never guessed.
    - Confirmed from source: with `allowAPI=false`, aztft's resolver, the populate step and the dynamic ID builder never run. aztft does link `azidentity` and 31 ARM client packages, about 14 MB.
    - Resource names keep their case.
-3. **Rules**, strongest first. A rule that finds several candidates stops (ambiguous) and never falls through to a weaker one:
+4. **Rules**, strongest first. A rule that finds several candidates stops (ambiguous) and never falls through to a weaker one:
 
    | Rule | Condition | Emitted |
    | --- | --- | --- |
@@ -447,8 +458,21 @@ Builds on proposed [ADR-0007](adr/0007-azure-type-mapping-via-aztft.md). Matcher
    - `unique-type` is off whenever anything in the module wasn't read, because "exactly one instance in config" is then unknown.
 
    A literal name with no live match is **missing**: it never falls back to `unique-type`. Every match is one-to-one. A live ID claimed by two addresses makes both ambiguous. Non-`azurerm` resources (`random_*`, `terraform_data`, `tls_*`) are **gaps**: plan will propose creating them. Unclaimed live resources are **orphans**.
-4. **Emit** `groundstate_imports.tf`: only `import` blocks, each preceded by its rule. Inferred matches are commented out. Import IDs are quoted by hclwrite, so `${` can't become a template. The file starts with a marker, and a file without the marker is never overwritten. Re-running with the same result writes nothing.
-5. Run `plan`. Success is imports only, with zero changes.
+5. **Emit** `groundstate_imports.tf`: only `import` blocks, each preceded by its rule. Inferred matches are commented out. Import IDs are quoted by hclwrite, so `${` can't become a template. The file starts with a marker, and a file without the marker is never overwritten. Re-running with the same result writes nothing.
+6. Run `plan`. Success is imports only, with zero changes.
+
+**Sandbox run (2026-12-13, Terraform 1.13.3, azurerm ~> 4.0, deleted afterwards).** The sandbox had:
+- a resource group
+- a storage account with shared keys off
+- a VNet with subnet `default`
+- two user-assigned identities via `for_each`, one tagged `groundstate:address`
+
+Results:
+- `reconstruct` matched 5 of 6 addresses: the group by `name`, the identity by `tag`, and the rest by `name+resource-group`. The subnet was missing, because it isn't enumerated. Exit 3, `blocked`.
+- First `plan` on a scratch copy (local backend, plan only): 4 clean imports. It also showed an **update** on the tagged identity: config didn't set the tag, so plan removed it. The tag match's note now says to remove the tag after the file is written.
+- After removing the tag and adding the subnet import by hand: the only diff was in the sandbox config itself (`default_outbound_access_enabled`, a newer Azure default), which `verify` exists to catch.
+- With that config corrected: **`import-only`, 6 imports, 0 blocking**. Every generated import ID was right.
+- First live query: Resource Graph rejected `kind = ''`, because `kind` is a KQL keyword. It now uses `['kind'] = ''`, pinned by a test.
 
 **Corpus** (`internal/reconstruct/match_test.go`): 18 cases, a config-fixture end-to-end test, and render tests. Each safety rule was mutation-checked against it:
 - one-to-one matching
