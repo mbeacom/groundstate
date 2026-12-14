@@ -200,9 +200,17 @@ func runReconstruct(ctx context.Context, cmd *cobra.Command, g *globals, o *reco
 			return toolErr("workspace %q: write evidence: %w", j.ws.Name, err)
 		}
 		phase, outcome := j.ws.Status.Phase, verify.OutcomeVerified
-		if needsHuman {
+		switch {
+		case needsHuman:
 			phase, outcome = manifest.PhaseBlocked, verify.OutcomeBlocked
 			if err := j.ws.Record(phase, "reconstruct: "+reason+"; see evidence", t); err != nil {
+				return toolErr("workspace %q: %w", j.ws.Name, err)
+			}
+		case j.ws.Status.Phase.IsTerminalError():
+			// A clean re-run after blocked/failed returns to the phase it
+			// left, clearing the stale reason.
+			phase = j.ws.Status.LastGoodPhase
+			if err := j.ws.Record(phase, "", t); err != nil {
 				return toolErr("workspace %q: %w", j.ws.Name, err)
 			}
 		}

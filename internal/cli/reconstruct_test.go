@@ -100,6 +100,35 @@ variable "kv" {}
 	}
 }
 
+// Fixing what blocked a workspace and re-running must unblock it.
+func TestReconstructCleanRerunUnblocks(t *testing.T) {
+	tf := rgTF + `
+resource "azurerm_key_vault" "kv" {
+  name                = "kv1"
+  resource_group_name = azurerm_resource_group.app.name
+}
+`
+	mpath, co, w, fl := setupReconstruct(t, tf, []string{"rg-app"})
+	rg := reconstruct.Live{ID: "/subscriptions/" + testSub + "/resourceGroups/rg-app", Name: "rg-app"}
+	fl.live = []reconstruct.Live{rg}
+	args := []string{"reconstruct", "--manifest", mpath, "--checkout", co, "--workspace", w.Name, "--subscription", testSub}
+	if code, out, _ := run(t, args...); code != 3 {
+		t.Fatalf("first run exit %d\n%s", code, out)
+	}
+	git(t, co, "add", "-A")
+	git(t, co, "-c", "user.email=t@example.invalid", "-c", "user.name=t", "commit", "-qm", "imports")
+	fl.live = append(fl.live, reconstruct.Live{ID: "/subscriptions/" + testSub + "/resourceGroups/rg-app/providers/Microsoft.KeyVault/vaults/kv1", Name: "kv1", ResourceGroup: "rg-app"})
+	code, out, errs := run(t, args...)
+	if code != 0 {
+		t.Fatalf("clean re-run exit %d\n%s%s", code, out, errs)
+	}
+	m, _ := manifest.Load(mpath)
+	st := m.Workspaces[0].Status
+	if st.Phase != manifest.PhaseTargeted || st.Reason != "" || st.LastGoodPhase != "" {
+		t.Fatalf("still blocked after a clean re-run: %+v", st)
+	}
+}
+
 func TestReconstructRefuses(t *testing.T) {
 	cases := []struct {
 		name string

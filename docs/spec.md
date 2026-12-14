@@ -417,7 +417,7 @@ Sandbox-checked 2026-12-13, with an app registration (`app.terraform.io` trust a
 Builds on proposed [ADR-0007](adr/0007-azure-type-mapping-via-aztft.md). `groundstate reconstruct --workspace <w> --checkout <dir> --subscription <id> [--dry-run]` runs steps 1–4. `--apply-imports`, the one apply ADR-0004 allows, comes in its own change.
 
 - **Scope:** the workspace's `scope.resourceGroups` in `--subscription`. Both are required. An empty scope is refused, never widened, and the backend's subscription is not assumed.
-- **Phase:** generating imports doesn't advance the phase; applying them will. It's valid only where `reconstructed` would be next. Anything that needs a human (ambiguous, missing, inferred, gaps) records `blocked`, with counts in the reason and exit 3.
+- **Phase:** generating imports doesn't advance the phase; applying them will. It's valid only where `reconstructed` would be next. Anything that needs a human (ambiguous, missing, inferred, gaps) records `blocked`, with counts in the reason and exit 3. A clean re-run returns a blocked workspace to its last good phase.
 - **Writing:** writing the file needs a clean git tree under the workspace path, as for `rewrite`. A re-run with an unchanged result needs neither.
 
 1. **Expected addresses** (`config.ManagedResources`): every managed resource block in the root module, read with `hclsyntax`.
@@ -432,10 +432,11 @@ Builds on proposed [ADR-0007](adr/0007-azure-type-mapping-via-aztft.md). `ground
    - Override files (`override.tf`, `*_override.tf`) are reported as incomplete, and every address they override is left unmatched, because their merge isn't modelled.
    - These are also left unmatched: addresses declared twice, labels that aren't valid identifiers, and `for_each` sets with a null element.
 2. **Live resources** (`Graph`, the official `armresourcegraph` client, read-only):
-   - It queries `resources` in the listed groups plus the groups themselves from `resourcecontainers`, paged, and errors on a truncated result.
+   - It queries `resources` in the listed groups plus the groups themselves from `resourcecontainers`, paged. It errors on a truncated result, and when the rows gathered don't equal the service's `totalRecords`: a dropped page could make a name look unique.
+   - Paging checked live: page size 1 over a group with three identities returned the same 4 rows as the default size.
    - Resource group names and the subscription ID are validated before they're quoted into KQL.
    - The `id` column is used verbatim, keeping its casing; it is never rebuilt from the lowercased `resourceGroup` column.
-   - It projects `kind` and VM `osType`. When the ID maps to several types, these rule types in or out: Linux/Windows, web/function/logic app, VM OS. A contradiction is never matched.
+   - It projects `kind` and VM `osType`. When the ID maps to several types, these rule types in or out: Linux/Windows, web/function/logic app, VM OS. A contradiction is never matched. **Unverified:** the `kind` values and the `osType` projection are taken from docs, not from a live web app or VM.
    - Tags are used for matching but never serialised to evidence.
    - **Not enumerated:** child resources (subnets, storage containers, Key Vault secrets), role assignments and other extension resources. Their addresses show as missing, and the report says why.
 3. **Type mapping** (`Aztft`): `magodo/aztft` with `allowAPI=false`, so it makes no Azure calls and needs no credentials. Probed on aztft v0.3.0:
@@ -468,9 +469,9 @@ Builds on proposed [ADR-0007](adr/0007-azure-type-mapping-via-aztft.md). `ground
 - two user-assigned identities via `for_each`, one tagged `groundstate:address`
 
 Results:
-- `reconstruct` matched 5 of 6 addresses: the group by `name`, the identity by `tag`, and the rest by `name+resource-group`. The subnet was missing, because it isn't enumerated. Exit 3, `blocked`.
-- First `plan` on a scratch copy (local backend, plan only): 4 clean imports. It also showed an **update** on the tagged identity: config didn't set the tag, so plan removed it. The tag match's note now says to remove the tag after the file is written.
-- After removing the tag and adding the subnet import by hand: the only diff was in the sandbox config itself (`default_outbound_access_enabled`, a newer Azure default), which `verify` exists to catch.
+- `reconstruct` matched 5 of 6 addresses and generated their 5 import blocks: the group by `name`, the identity by `tag`, and the rest by `name+resource-group`. The subnet was missing, because it isn't enumerated. Exit 3, `blocked`.
+- First `plan` on a scratch copy (local backend, plan only): **dirty**. There were 4 clean imports, plus an **update** on the tagged identity (config didn't set the tag, so plan removed it) and a create for the subnet. The tag match's note now says to remove the tag after the file is written.
+- After removing the tag and writing the sixth import (the subnet) by hand: the only diff was in the sandbox config itself (`default_outbound_access_enabled`, a newer Azure default), which `verify` exists to catch.
 - With that config corrected: **`import-only`, 6 imports, 0 blocking**. Every generated import ID was right.
 - First live query: Resource Graph rejected `kind = ''`, because `kind` is a KQL keyword. It now uses `['kind'] = ''`, pinned by a test.
 

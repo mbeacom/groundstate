@@ -270,10 +270,10 @@ func MatchResources(res config.Resources, live []Live, tm TypeMapper) Result {
 	return r
 }
 
-const reasonMissing = "no live resource of this type in scope"
+const reasonMissing = "no live resource of this type listed in scope"
 
 func reasonNotFound(e config.Instance) string {
-	return fmt.Sprintf("no live resource of this type named %q in scope", e.Name)
+	return fmt.Sprintf("no live resource of this type named %q listed in scope", e.Name)
 }
 
 func ids(ps []pair) []string {

@@ -86,6 +86,7 @@ func (g Graph) List(ctx context.Context, s Scope) ([]Live, error) {
 	}
 	var out []Live
 	var skip *string
+	var total *int64
 	for i := 0; ; i++ {
 		if i > 10000 {
 			return nil, errors.New("resource graph: too many pages")
@@ -111,9 +112,17 @@ func (g Graph) List(ctx context.Context, s Scope) ([]Live, error) {
 			return nil, err
 		}
 		out = append(out, rows...)
+		if total == nil {
+			total = resp.TotalRecords
+		}
 		if resp.SkipToken == nil || *resp.SkipToken == "" {
 			if resp.ResultTruncated != nil && *resp.ResultTruncated == armresourcegraph.ResultTruncatedTrue {
 				return nil, errors.New("resource graph: result truncated")
+			}
+			// A dropped page would make a name look unique in scope, so the
+			// row count must equal what the service says it holds.
+			if total != nil && int64(len(out)) != *total {
+				return nil, fmt.Errorf("resource graph: got %d rows, service reported %d", len(out), *total)
 			}
 			return out, nil
 		}
