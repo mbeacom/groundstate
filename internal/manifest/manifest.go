@@ -108,6 +108,9 @@ type Scope struct {
 	// it otherwise. It is never defaulted to the backend's subscription.
 	Subscription   string   `yaml:"subscription,omitempty"`
 	ResourceGroups []string `yaml:"resourceGroups,omitempty"`
+	// Exclude lists addresses (or whole blocks, type.name) reconstruct must
+	// not import, such as a random_password Terraform should recreate.
+	Exclude []string `yaml:"exclude,omitempty"`
 }
 
 type Status struct {

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"github.com/mbeacom/groundstate/internal/config"
 	"os"
 	"path/filepath"
 	"strings"
@@ -40,8 +41,13 @@ func Render(r Result) []byte {
 			fmt.Fprintf(&b, "; %s", m.Note)
 		}
 		b.WriteString("\n")
+		if m.Confirmed {
+			b.WriteString(confirmedMarker + " inferred, and uncommented by a human with this same ID.\n")
+			b.WriteString(text)
+			continue
+		}
 		if m.Inferred {
-			b.WriteString("# INFERRED: confirm this is the right resource, then uncomment.\n")
+			b.WriteString(inferredMarker + " confirm this is the right resource, then uncomment.\n")
 			for _, line := range strings.Split(strings.TrimRight(text, "\n"), "\n") {
 				b.WriteString("# " + line + "\n")
 			}
@@ -51,6 +57,38 @@ func Render(r Result) []byte {
 	}
 	return b.Bytes()
 }
+
+// Confirmations returns the import blocks of a previous imports file that
+// a human uncommented: live blocks directly under an INFERRED or CONFIRMED
+// marker. A block that was strong last time is not a confirmation, so a
+// match that weakens to inferred is commented out again. prev must be a
+// file groundstate wrote (it starts with Marker).
+func Confirmations(prev []byte) ([]config.Import, error) {
+	if !bytes.HasPrefix(prev, []byte(Marker+"\n")) {
+		return nil, nil
+	}
+	imps, _, err := config.ParseImports(prev, ImportsFile)
+	if err != nil {
+		return nil, err
+	}
+	lines := strings.Split(string(prev), "\n")
+	var out []config.Import
+	for _, imp := range imps {
+		if imp.Line < 2 || imp.Line > len(lines) {
+			continue
+		}
+		above := lines[imp.Line-2]
+		if strings.HasPrefix(above, inferredMarker) || strings.HasPrefix(above, confirmedMarker) {
+			out = append(out, imp)
+		}
+	}
+	return out, nil
+}
+
+const (
+	inferredMarker  = "# INFERRED:"
+	confirmedMarker = "# CONFIRMED:"
+)
 
 // Write writes content to dir/ImportsFile, refusing to replace a file that
 // groundstate didn't write. It reports whether the file changed.

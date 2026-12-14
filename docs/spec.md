@@ -75,6 +75,7 @@ workspaces:
     scope:             # used by reconstruct only
       subscription: 00000000-0000-0000-0000-000000000000  # optional; or --subscription
       resourceGroups: [rg-payments-prod]
+      exclude: [random_password.db]  # optional; never imported (see §5)
     status:
       phase: verified  # see §3.1 for the phase graph
       reason: ""       # required when phase is failed or blocked
@@ -467,6 +468,24 @@ Builds on proposed [ADR-0007](adr/0007-azure-type-mapping-via-aztft.md). `ground
    - `unique-type` is off whenever anything in the module wasn't read, because "exactly one instance in config" is then unknown.
 
    A literal name with no live match is **missing**: it never falls back to `unique-type`. Every match is one-to-one. A live ID claimed by two addresses makes both ambiguous. Non-`azurerm` resources (`random_*`, `terraform_data`, `tls_*`) are **gaps**: plan will propose creating them. Unclaimed live resources are **orphans**.
+   **Human inputs, applied before any rule:**
+   - **Your own `import` blocks** in the module (any `.tf` file except the generated one) resolve their address. Nothing is emitted for it, and it doesn't block.
+     - Its ID is claimed, whether it names the live ID or the import ID, so no other address can take that resource.
+     - If reconstruct would have matched a different ID, the disagreement is reported (yours wins).
+     - A `for_each` import (`to = type.name[each.key]`) resolves every instance of that block, including a block whose instances groundstate can't expand.
+     - A static import of one key of an unexpanded block leaves the block missing, with a note, since it can't prove the other keys.
+     - Imports whose `to` isn't static, or is in a module, are noted and otherwise ignored.
+     - An import targeting no resource in config is a warning.
+   - **`scope.exclude`** lists addresses, or block addresses covering every instance, that must not be imported, such as a `random_password` Terraform should recreate.
+     - Excluded addresses aren't emitted and don't block reconstruct.
+     - `verify` still fails on the resulting `create` (ADR-0004, proposed), so an excluded address can't reach `verified` without a ratified change there.
+     - An entry matching nothing is a warning.
+   - **Confirmations.** An inferred block a human uncommented in the previous generated file is kept live as `# CONFIRMED`, and no longer blocks, but only if:
+     - the same address matches the same import ID on the re-run, and
+     - the block sits directly under its `# INFERRED`/`# CONFIRMED` marker. A strong match that weakens to inferred is not a confirmation.
+
+     Anything else is commented out again, with the reason. Commit your edit first: the re-run rewrites the marker, which needs a clean tree.
+   - **"Resolved in the latest state"** (an address already in the target backend's state) comes with `--apply-imports`, which reads that state.
 5. **Emit** `groundstate_imports.tf`: only `import` blocks, each preceded by its rule. Inferred matches are commented out. Import IDs are quoted by hclwrite, so `${` can't become a template. The file starts with a marker, and a file without the marker is never overwritten. Re-running with the same result writes nothing.
 6. Run `plan`. Success is imports only, with zero changes.
 

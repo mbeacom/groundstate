@@ -163,13 +163,28 @@ func runReconstruct(ctx context.Context, cmd *cobra.Command, g *globals, o *reco
 		if err != nil {
 			return toolErr("workspace %q: %v", j.ws.Name, err)
 		}
-		r := reconstruct.MatchResources(j.res, live, reconstruct.Aztft{})
+		opts := reconstruct.Options{Exclude: j.ws.Scope.Exclude}
+		user, notes, err := config.UserImports(j.dir, reconstruct.ImportsFile)
+		if err != nil {
+			return toolErr("workspace %q: read import blocks: %v", j.ws.Name, err)
+		}
+		opts.UserImports = user
+		// Confirmations come only from a file groundstate wrote.
+		if prev, err := os.ReadFile(filepath.Join(j.dir, reconstruct.ImportsFile)); err == nil {
+			conf, err := reconstruct.Confirmations(prev)
+			if err != nil {
+				return toolErr("workspace %q: %s: %v", j.ws.Name, reconstruct.ImportsFile, err)
+			}
+			opts.Confirmed = conf
+		}
+		r := reconstruct.MatchWith(j.res, live, reconstruct.Aztft{}, opts)
+		r.Incomplete = append(r.Incomplete, notes...)
 		r.Incomplete = append(r.Incomplete, reconstruct.NotEnumerated)
 		content := reconstruct.Render(r)
 		counts := r.Counts()
 		needsHuman := counts["inferred"]+counts["ambiguous"]+counts["missing"]+counts["gaps"] > 0
-		reason := fmt.Sprintf("%d matched, %d inferred, %d ambiguous, %d missing, %d gaps, %d orphans",
-			counts["matched"], counts["inferred"], counts["ambiguous"], counts["missing"], counts["gaps"], counts["orphans"])
+		reason := fmt.Sprintf("%d matched (%d confirmed), %d inferred, %d ambiguous, %d missing, %d gaps, %d resolved by your imports, %d excluded, %d orphans",
+			counts["matched"], counts["confirmed"], counts["inferred"], counts["ambiguous"], counts["missing"], counts["gaps"], counts["resolved"], counts["excluded"], counts["orphans"])
 
 		if o.dryRun {
 			fmt.Fprintf(out, "%s: %s\n--- %s\n%s", j.ws.Name, reason, reconstruct.ImportsFile, content)
@@ -246,7 +261,10 @@ func runReconstruct(ctx context.Context, cmd *cobra.Command, g *globals, o *reco
 func printReport(w interface{ Write([]byte) (int, error) }, r reconstruct.Result) {
 	for _, m := range r.Matches {
 		tag := "match"
-		if m.Inferred {
+		switch {
+		case m.Confirmed:
+			tag = "CONFIRMED"
+		case m.Inferred:
 			tag = "INFERRED"
 		}
 		fmt.Fprintf(w, "  %-8s %s <- %s (%s)\n", tag, m.Address, m.ID, m.Rule)
@@ -259,6 +277,19 @@ func printReport(w interface{ Write([]byte) (int, error) }, r reconstruct.Result
 	}
 	for _, u := range r.Gaps {
 		fmt.Fprintf(w, "  GAP      %s: %s\n", u.Address, u.Reason)
+	}
+	for _, x := range r.Resolved {
+		fmt.Fprintf(w, "  resolved %s by your import at %s", x.Address, x.At)
+		if x.Note != "" {
+			fmt.Fprintf(w, " - %s", x.Note)
+		}
+		fmt.Fprintln(w)
+	}
+	for _, x := range r.Excluded {
+		fmt.Fprintf(w, "  excluded %s: plan will propose creating it, which verify blocks until ADR-0004 says otherwise\n", x.Address)
+	}
+	for _, x := range r.Warnings {
+		fmt.Fprintf(w, "  warning: %s\n", x)
 	}
 	for _, o := range r.Orphans {
 		fmt.Fprintf(w, "  orphan   %s: %s\n", o.ID, o.Reason)
