@@ -175,7 +175,7 @@ func TestPlanSkipsWorkspacesPastPlanned(t *testing.T) {
 	mpath := setupPlan(t, manifest.PhaseVerified, nil)
 	before := readAll(t, mpath)
 	code, out, _ := run(t, "plan", "--manifest", mpath)
-	if code != 0 || !strings.Contains(out, "already verified") || !strings.Contains(out, "already blocked") {
+	if code != 0 || !strings.Contains(out, "already verified") || !strings.Contains(out, "blocked after targeted by a later step") {
 		t.Fatalf("exit %d out %s", code, out)
 	}
 	if !bytes.Equal(before, readAll(t, mpath)) {
@@ -434,4 +434,73 @@ func setupMoveAt(t *testing.T, mpath string, tgt *memTarget) string {
 	resolveEngine = func(context.Context, manifest.Engine, string) (string, error) { return "/fake/terraform", nil }
 	t.Cleanup(func() { pusherFactory, resolveEngine = oldP, oldR })
 	return mpath
+}
+
+// A re-check that fails revokes the phase it had granted, so the next
+// command cannot step past the block; and a bare run leaves blocks that a
+// later step recorded (with their reasons) alone.
+func TestRevokedPhaseCannotBeSteppedPast(t *testing.T) {
+	t.Run("plan blocks a planned workspace; target refuses it", func(t *testing.T) {
+		mpath := setupPlan(t, manifest.PhasePlanned, nil) // backup missing
+		if code, _, _ := run(t, "plan", "--manifest", mpath, "--workspace", "payments-core-prod"); code != 3 {
+			t.Fatalf("plan exit %d", code)
+		}
+		if st := load(t, mpath).Workspaces[0].Status; st.LastGoodPhase != manifest.PhaseDiscovered {
+			t.Fatalf("lastGoodPhase %q, want discovered", st.LastGoodPhase)
+		}
+		f := &fakeBlobs{}
+		useBlobs(t, f, nil)
+		before := readAll(t, mpath)
+		if code, _, errOut := run(t, "target", "--manifest", mpath, "--workspace", "payments-core-prod"); code != 1 || !strings.Contains(errOut, "run plan first") {
+			t.Errorf("explicit target exit %d: %s", code, errOut)
+		}
+		if code, out, _ := run(t, "target", "--manifest", mpath); code != 0 || !strings.Contains(out, "run plan first") {
+			t.Errorf("bare target exit %d: %s", code, out)
+		}
+		if f.calls != 0 || !bytes.Equal(before, readAll(t, mpath)) {
+			t.Errorf("target acted on a workspace plan had blocked (calls %d)", f.calls)
+		}
+	})
+	t.Run("target blocks a targeted workspace; move refuses it", func(t *testing.T) {
+		tgt := &memTarget{}
+		mpath := setupMove(t, manifest.PhaseTargeted, stateDoc("L", 1, "a"), tgt)
+		useBlobs(t, &fakeBlobs{err: &azcore.ResponseError{StatusCode: 404, ErrorCode: "ContainerNotFound"}}, nil)
+		if code, _, _ := run(t, "target", "--manifest", mpath, "--workspace", "payments-core-prod"); code != 3 {
+			t.Fatalf("target exit %d", code)
+		}
+		if st := load(t, mpath).Workspaces[0].Status; st.LastGoodPhase != manifest.PhasePlanned {
+			t.Fatalf("lastGoodPhase %q, want planned", st.LastGoodPhase)
+		}
+		if code, _, errOut := run(t, "move", "--manifest", mpath, "--workspace", "payments-core-prod"); code != 1 || tgt.pushes != 0 {
+			t.Errorf("move exit %d pushes %d: %s", code, tgt.pushes, errOut)
+		}
+	})
+	t.Run("bare target leaves a later step's block alone", func(t *testing.T) {
+		// ledger-prod is blocked after targeted ("2 ambiguous matches").
+		mpath := setupPlan(t, manifest.PhasePlanned, nil)
+		before := load(t, mpath).Workspaces[1].Status
+		f := &fakeBlobs{}
+		useBlobs(t, f, nil)
+		code, out, _ := run(t, "target", "--manifest", mpath)
+		if code != 0 || f.calls != 1 || !strings.Contains(out, "ledger-prod: blocked") {
+			t.Fatalf("exit %d calls %d out %s", code, f.calls, out)
+		}
+		m := load(t, mpath)
+		if m.Workspaces[0].Status.Phase != manifest.PhaseTargeted || !equalJSON(t, before, m.Workspaces[1].Status) {
+			t.Errorf("statuses %+v / %+v", m.Workspaces[0].Status, m.Workspaces[1].Status)
+		}
+	})
+	t.Run("bare plan leaves a target block alone", func(t *testing.T) {
+		mpath := setupPlan(t, manifest.PhasePlanned, leakyState("1.13.3"))
+		m := load(t, mpath)
+		m.Workspaces[0].Status = manifest.Status{Phase: manifest.PhaseBlocked, LastGoodPhase: manifest.PhasePlanned, Reason: "container missing"}
+		m.Save(mpath)
+		before := readAll(t, mpath)
+		if code, out, _ := run(t, "plan", "--manifest", mpath); code != 0 || !strings.Contains(out, "blocked after planned by a later step") {
+			t.Fatalf("exit %d out %s", code, out)
+		}
+		if !bytes.Equal(before, readAll(t, mpath)) {
+			t.Error("plan overwrote a block target recorded")
+		}
+	})
 }

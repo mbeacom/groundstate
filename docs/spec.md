@@ -107,7 +107,7 @@ The manifest schema is versioned. Generate a JSON Schema from Go types for edito
 
 - Any phase can go to `failed` (a gate tripped or a command errored) or `blocked` (needs a human, for example an ambiguous match or a `move` refusal). Both require a non-empty `status.reason`.
 - Workspace names follow HCP's rules: letters, digits, `-` and `_`, at most 90 characters, starting with a letter or digit. Names become directory names under `evidence/` and `.groundstate/work/`.
-- Re-running the command that failed retries from `status.lastGoodPhase`: it may re-enter that phase or the one after it, never skip ahead. Only a strategy change resets `phase` to `planned`.
+- Re-running the command that failed retries from `status.lastGoodPhase`: it may re-enter that phase or the one after it, never skip ahead. Only a strategy change (`plan --strategy`, §4.7) moves a workspace backwards: it resets to `discovered` and plans again, so it ends `planned` or `blocked`.
 - In M1, `target` runs in check-only mode: it confirms the container exists and that the credential groundstate runs with can list it, then records `targeted` (§4.7). The pipeline identity's access is not checked yet. Provisioning (`target --apply`) comes in M2.
 
 **`stateSource` schemes.**
@@ -418,7 +418,7 @@ Sandbox-checked 2026-12-13, with an app registration (`app.terraform.io` trust a
 
 These two commands take a workspace from `discovered` to `targeted`, so no phase is ever edited by hand.
 
-**`plan [--workspace <name>]... [--strategy <s>] [--dry-run]`** reads only local files and contacts nothing. With no `--workspace`, every workspace is considered. It acts on a workspace that is `discovered` or `planned`, or `failed`/`blocked` with one of those as `lastGoodPhase`. Anything further along is skipped with a note. It checks what the strategy needs:
+**`plan [--workspace <name>]... [--strategy <s>] [--dry-run]`** reads only local files and contacts nothing. With no `--workspace`, every workspace is considered. It acts on a workspace that is `discovered` or `planned`, or that plan itself blocked (`lastGoodPhase: discovered`). Anything else is skipped with a note, including a block a later step recorded: that step clears it, and its reason stays. It checks what the strategy needs:
 
 | Strategy | Check | Blocked when |
 |---|---|---|
@@ -426,7 +426,7 @@ These two commands take a workspace from `discovered` to `targeted`, so no phase
 | `reconstruct` | `scope.resourceGroups` is set | the list is empty. A missing `scope.subscription` is only a note (`--subscription` supplies it) |
 | `defer` | none | never; `defer` stops at `planned` |
 
-- Passing → `planned`; otherwise → `blocked` with the reason. A re-run of a planned workspace checks again (idempotent).
+- Passing → `planned`; otherwise → `blocked` with the reason. A re-run of a planned workspace checks again (idempotent). A failed re-check **revokes** `planned`: `lastGoodPhase` becomes `discovered`, so `target` cannot step past the block.
 - **Strategy change.** `--strategy` takes exactly one `--workspace`. It is the one way a workspace goes backwards (§3.1). It sets the strategy and resets the status to `discovered`, then plans as above.
   - It fills `container` and `key` only when they are empty, with the same defaults as `discover`.
   - It is refused for a `verified` workspace.
@@ -434,7 +434,13 @@ These two commands take a workspace from `discovered` to `targeted`, so no phase
 - Evidence (`-plan.json`) holds the strategy (and the previous one, after `--strategy`), the container and key, and the source's kind and snapshot metadata (lineage, serial, writer version, hashes). It never holds values. `--dry-run` writes nothing.
 
 **`target [--workspace <name>]... [--dry-run]`** runs in check-only mode in M1.
-- It acts on a planned workspace, a targeted one (a re-check), or one that failed or blocked from either of those. It skips `defer`, and anything past `targeted`, without contacting Azure. A `discovered` workspace named with `--workspace` is a usage error: run `plan` first.
+- It acts on a planned workspace, a targeted one (a re-check), or one that target itself failed or blocked (`lastGoodPhase: planned`). It skips, without contacting Azure:
+  - `defer` workspaces
+  - anything past `targeted`
+  - a block a later step recorded (for example `reconstruct`'s ambiguous matches), whose reason stays
+
+  A `discovered` workspace named with `--workspace` is a usage error: run `plan` first.
+- A failed re-check **revokes** `targeted`: `lastGoodPhase` becomes `planned`, so `move` and `reconstruct` cannot step past the block.
 - For each workspace it makes one data-plane call with Entra ID (`DefaultAzureCredential`, so `az login` works): list blobs in `<storageAccount>/<container>` with prefix `key`, at most one result. That proves the container exists and the credential holds a data-plane read role (an ARM existence check would not, with shared keys off). It also says whether the key blob already exists and whether it is leased.
 - The only storage access the code has is one `List` method, with no method to write, lease or delete (a test checks this). Nothing is created.
 

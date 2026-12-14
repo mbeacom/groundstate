@@ -104,8 +104,12 @@ func runTarget(ctx context.Context, cmd *cobra.Command, g *globals, o *targetOpt
 				return toolErr("workspace %q has strategy defer; it is never targeted", ws.Name)
 			}
 			continue
-		case manifest.CheckTransition(ws.Strategy, ws.Status, manifest.PhaseTargeted) == nil:
+		case targetable(ws.Status):
 			jobs = append(jobs, ws)
+		case ws.Status.Phase.IsTerminalError() && ws.Status.LastGoodPhase != manifest.PhaseDiscovered:
+			// Blocked by a later step (move, reconstruct, ...): its reason
+			// stays, and so does the phase it may resume from.
+			skip(fmt.Sprintf("%s after %s by a later step: re-run that step", ws.Status.Phase, ws.Status.LastGoodPhase))
 		case pastTargeted(ws):
 			skip(fmt.Sprintf("already %s; nothing to check", ws.Status.Phase))
 		default:
@@ -153,6 +157,11 @@ func runTarget(ctx context.Context, cmd *cobra.Command, g *globals, o *targetOpt
 			if err := ws.Record(phase, cr.Reason, t); err != nil {
 				return toolErr("workspace %q: %w", ws.Name, err)
 			}
+			if phase.IsTerminalError() {
+				// A failed re-check revokes targeted: the last good phase is
+				// planned, so move and reconstruct cannot step past the block.
+				ws.Status.LastGoodPhase = manifest.PhasePlanned
+			}
 			ws.Status.Evidence, ws.Status.Plan = rel, nil
 			if err := m.Save(g.manifest); err != nil {
 				return toolErr("save manifest: %w", err)
@@ -187,6 +196,16 @@ func runTarget(ctx context.Context, cmd *cobra.Command, g *globals, o *targetOpt
 		return &exitError{code: code}
 	}
 	return nil
+}
+
+// targetable reports whether target may (re)check the workspace: it is
+// planned or targeted, or was failed/blocked by target itself (last good
+// phase planned).
+func targetable(st manifest.Status) bool {
+	if st.Phase.IsTerminalError() {
+		return st.LastGoodPhase == manifest.PhasePlanned
+	}
+	return st.Phase == manifest.PhasePlanned || st.Phase == manifest.PhaseTargeted
 }
 
 // pastTargeted reports whether the workspace's (last good) phase comes after

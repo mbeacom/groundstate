@@ -130,7 +130,11 @@ func runPlan(cmd *cobra.Command, g *globals, o *planOpts) error {
 		r := planResult{Name: ws.Name, Strategy: ws.Strategy, Notes: []string{}}
 		if !plannable(ws.Status) {
 			r.Phase, r.Skipped = ws.Status.Phase, true
-			r.Notes = append(r.Notes, fmt.Sprintf("already %s; plan has nothing to do (use --strategy to start over)", ws.Status.Phase))
+			note := fmt.Sprintf("already %s; plan has nothing to do (use --strategy to start over)", ws.Status.Phase)
+			if ws.Status.Phase.IsTerminalError() {
+				note = fmt.Sprintf("%s after %s by a later step: re-run that step (or use --strategy to start over)", ws.Status.Phase, ws.Status.LastGoodPhase)
+			}
+			r.Notes = append(r.Notes, note)
 			results = append(results, r)
 			continue
 		}
@@ -156,6 +160,11 @@ func runPlan(cmd *cobra.Command, g *globals, o *planOpts) error {
 		}
 		if err := ws.Record(ev.Phase, ev.Reason, t); err != nil {
 			return toolErr("workspace %q: %w", ws.Name, err)
+		}
+		if ev.Phase == manifest.PhaseBlocked {
+			// A failed re-check revokes planned: the last good phase is
+			// discovered, so target cannot step past the block.
+			ws.Status.LastGoodPhase = manifest.PhaseDiscovered
 		}
 		ws.Status.Evidence, ws.Status.Plan = rel, nil
 		r.Evidence = rel
@@ -226,14 +235,14 @@ func selectWorkspaces(m *manifest.Manifest, names []string) ([]*manifest.Workspa
 }
 
 // plannable reports whether plan may (re)record the workspace: it is
-// discovered or planned, or failed/blocked with one of those as its last
-// good phase.
+// discovered or planned, or blocked by plan itself (last good phase
+// discovered). A block recorded by a later step (target, last good phase
+// planned) is that step's to clear, so plan leaves it and its reason alone.
 func plannable(st manifest.Status) bool {
-	p := st.Phase
-	if p.IsTerminalError() {
-		p = st.LastGoodPhase
+	if st.Phase.IsTerminalError() {
+		return st.LastGoodPhase == manifest.PhaseDiscovered
 	}
-	return p == manifest.PhaseDiscovered || p == manifest.PhasePlanned
+	return st.Phase == manifest.PhaseDiscovered || st.Phase == manifest.PhasePlanned
 }
 
 // planOne checks what the strategy needs. It reads the state source only
