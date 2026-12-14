@@ -14,12 +14,55 @@ import (
 const AddressTag = "groundstate:address"
 
 // Live is a resource enumerated in Azure. Only identifying fields: no
-// properties, so nothing secret can pass through.
+// properties, so nothing secret can pass through. Tags are used for
+// matching but never serialised, since tag values can hold anything.
 type Live struct {
 	ID            string            `json:"id"`
 	Name          string            `json:"name"`
 	ResourceGroup string            `json:"resourceGroup,omitempty"`
-	Tags          map[string]string `json:"tags,omitempty"`
+	Kind          string            `json:"kind,omitempty"`
+	OSType        string            `json:"osType,omitempty"`
+	Tags          map[string]string `json:"-"`
+}
+
+// kindFits narrows a type the Azure ID alone can't settle, using the
+// resource's kind (web/function/logic apps) or OS type (VMs). known is false
+// when the live data doesn't say.
+func kindFits(tfType string, l Live) (fits, known bool) {
+	k := strings.ToLower(l.Kind)
+	has := func(s string) bool {
+		for _, p := range strings.Split(k, ",") {
+			if strings.TrimSpace(p) == s {
+				return true
+			}
+		}
+		return false
+	}
+	switch tfType {
+	case "azurerm_linux_web_app", "azurerm_windows_web_app", "azurerm_linux_function_app", "azurerm_windows_function_app", "azurerm_logic_app_standard":
+		if k == "" {
+			return false, false
+		}
+		linux, fn, wf := has("linux"), has("functionapp"), has("workflowapp")
+		switch tfType {
+		case "azurerm_logic_app_standard":
+			return wf, true
+		case "azurerm_linux_function_app":
+			return fn && linux && !wf, true
+		case "azurerm_windows_function_app":
+			return fn && !linux && !wf, true
+		case "azurerm_linux_web_app":
+			return !fn && !wf && linux, true
+		default:
+			return !fn && !wf && !linux, true
+		}
+	case "azurerm_linux_virtual_machine", "azurerm_windows_virtual_machine":
+		if l.OSType == "" {
+			return false, false
+		}
+		return strings.EqualFold(l.OSType, strings.TrimSuffix(strings.TrimPrefix(tfType, "azurerm_"), "_virtual_machine")), true
+	}
+	return true, false
 }
 
 // Rule names how a match was made, strongest first.
@@ -124,6 +167,14 @@ func MatchResources(res config.Resources, live []Live, tm TypeMapper) Result {
 			continue
 		}
 		for _, c := range cs {
+			if !c.Exact {
+				if fits, known := kindFits(c.TFType, l); known {
+					if !fits {
+						continue // kind/OS rules this type out
+					}
+					c.Exact = true
+				}
+			}
 			pairs = append(pairs, pair{l, c})
 		}
 	}
@@ -219,10 +270,10 @@ func MatchResources(res config.Resources, live []Live, tm TypeMapper) Result {
 	return r
 }
 
-const reasonMissing = "no live resource of this type in scope"
+const reasonMissing = "no live resource of this type listed in scope"
 
 func reasonNotFound(e config.Instance) string {
-	return fmt.Sprintf("no live resource of this type named %q in scope", e.Name)
+	return fmt.Sprintf("no live resource of this type named %q listed in scope", e.Name)
 }
 
 func ids(ps []pair) []string {
@@ -253,6 +304,11 @@ func matchOf(t string, e config.Instance, p pair, rule Rule) *Match {
 	case rule != RuleTag && !topLevel(p.live.ID):
 		m.Inferred = true
 		notes = append(notes, "child or extension resource: its name is only unique under a parent the config doesn't pin")
+	}
+	if rule == RuleTag {
+		// Found live: unless config sets or ignores the tag, plan proposes
+		// removing it, which is an update and fails the import-only gate.
+		notes = append(notes, "remove the "+AddressTag+" tag in Azure once this file is written (or add it to config/ignore_changes): otherwise plan proposes removing it")
 	}
 	if !p.c.Exact {
 		notes = append(notes, "the Azure ID maps to several azurerm types; the config's type was used")
