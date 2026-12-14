@@ -103,6 +103,12 @@ func forceable(force bool, reason string) Decision {
 	return refuse(true, reason)
 }
 
+// CheckEngineVersion reports whether a state written by stateVersion can be
+// read by engineVersion (spec §4.2 precheck).
+func CheckEngineVersion(stateVersion, engineVersion string) error {
+	return checkEngineVersion(stateVersion, engineVersion)
+}
+
 // checkEngineVersion requires the state's writer version to be <= the engine
 // that will read it. An empty state version is accepted (very old or
 // hand-built states); a non-empty one must parse.

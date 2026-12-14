@@ -59,7 +59,8 @@ func (p Phase) IsTerminalError() bool { return p == PhaseFailed || p == PhaseBlo
 //     after it — never skip ahead;
 //   - verified may regress to failed (a later verify found drift).
 //
-// Strategy changes are not transitions; they reset to planned elsewhere.
+// Strategy changes are not transitions: `plan --strategy` resets the status
+// to discovered and plans again (internal/cli/plan.go, spec §4.7).
 func CheckTransition(s Strategy, st Status, to Phase) error {
 	seq, ok := Sequence(s)
 	if !ok {

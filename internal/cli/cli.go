@@ -84,7 +84,7 @@ func newRoot(stdout, stderr io.Writer) *cobra.Command {
 	root.PersistentFlags().StringVar(&g.manifest, "manifest", "groundstate.yaml", "path to the manifest")
 	root.PersistentFlags().StringVarP(&g.output, "output", "o", "table", "output format: table or json")
 
-	root.AddCommand(newVersionCmd(), newManifestCmd(g), newVerifyCmd(g), newMoveCmd(g), newRewriteCmd(g), newDiscoverCmd(g), newSecretsCmd(g), newReconstructCmd(g))
+	root.AddCommand(newVersionCmd(), newManifestCmd(g), newVerifyCmd(g), newMoveCmd(g), newRewriteCmd(g), newDiscoverCmd(g), newPlanCmd(g), newTargetCmd(g), newSecretsCmd(g), newReconstructCmd(g))
 	return root
 }
 

@@ -107,8 +107,8 @@ The manifest schema is versioned. Generate a JSON Schema from Go types for edito
 
 - Any phase can go to `failed` (a gate tripped or a command errored) or `blocked` (needs a human, for example an ambiguous match or a `move` refusal). Both require a non-empty `status.reason`.
 - Workspace names follow HCP's rules: letters, digits, `-` and `_`, at most 90 characters, starting with a letter or digit. Names become directory names under `evidence/` and `.groundstate/work/`.
-- Re-running the command that failed retries from `status.lastGoodPhase`: it may re-enter that phase or the one after it, never skip ahead. Only a strategy change resets `phase` to `planned`.
-- In M1, `target` runs in check-only mode: it confirms the container exists and the identity can read it, then records `targeted`. Provisioning (`target --apply`) comes in M2.
+- Re-running the command that failed retries from `status.lastGoodPhase`: it may re-enter that phase or the one after it, never skip ahead. Only a strategy change (`plan --strategy`, §4.7) moves a workspace backwards: it resets to `discovered` and plans again, so it ends `planned` or `blocked`.
+- In M1, `target` runs in check-only mode: it confirms the container exists and that the credential groundstate runs with can list it, then records `targeted` (§4.7). The pipeline identity's access is not checked yet. Provisioning (`target --apply`) comes in M2.
 
 **`stateSource` schemes.**
 
@@ -149,8 +149,8 @@ All commands support `--manifest`, `--dry-run`, `--output json|table`, and `--wo
 | Command | Reads | Writes | Notes |
 | --- | --- | --- | --- |
 | `discover` | TFC API *or* repos + state backups | manifest (workspaces, vars metadata, varsets, VCS links, run triggers, policies) | Offline mode (M1, §4.4) scans repos for `cloud`/`remote` blocks and matches state backups. HCP mode is later. Never reads sensitive values. |
-| `plan` | manifest | manifest (strategy, container/key, scope defaults), human report | Picks `move` when a state source exists, otherwise `reconstruct`. |
-| `target` | manifest | Azure resources; pipeline files; federated credentials | Emits Terraform/Bicep for the backend rather than calling ARM directly by default (`--apply` to provision). |
+| `plan` | manifest, state source (metadata only) | manifest (status; strategy and empty container/key with `--strategy`), evidence | Checks what the strategy needs and records `planned` or `blocked`, per §4.7. `discover` proposes the strategy: `move` when a state source exists, otherwise `reconstruct`. |
+| `target` | manifest, Azure storage (data-plane list) | manifest (status), evidence; M2: Azure resources, pipeline files, federated credentials | M1 is check-only, per §4.7. M2 emits Terraform/Bicep for the backend rather than calling ARM directly by default (`--apply` to provision). |
 | `move` | state source | target blob | Validates lineage/serial/version per §4.2; refuses to overwrite a newer serial without `--force`. |
 | `reconstruct` | Azure (Resource Graph + aztft type mapping) + repo config | `groundstate_imports.tf` per workspace | Generates import blocks mapped to existing config addresses, per §5; never writes resource config. Imports only with `--apply-imports`, and only an import-only plan (§5 step 6). |
 | `rewrite` | repo | working-tree edit (M1); branch + PR later | `rewrite --workspace <name> --checkout <clone>`: HCL rewrite preserving comments/formatting, per §4.3. |
@@ -414,6 +414,61 @@ Sandbox-checked 2026-12-13, with an app registration (`app.terraform.io` trust a
 - paging with `$top=1` across three apps returned the same set as the default page size, so real `nextLink`s pass the same-host check
 - everything was deleted afterwards
 
+### 4.7 `plan` and `target` rules (M1, check-only)
+
+These two commands take a workspace from `discovered` to `targeted`, so no phase is ever edited by hand.
+
+**`plan [--workspace <name>]... [--strategy <s>] [--dry-run]`** reads only local files and contacts nothing. With no `--workspace`, every workspace is considered. It acts on a workspace that is `discovered` or `planned`, or that plan itself blocked (`lastGoodPhase: discovered`). Anything else is skipped with a note, including a block a later step recorded: that step clears it, and its reason stays. It checks what the strategy needs:
+
+| Strategy | Check | Blocked when |
+|---|---|---|
+| `move` | the `stateSource` is read and classified (`state.Classify`), the same precheck as §4.2 | the file is missing, is not raw state (a JSON export, an encrypted envelope, or anything unknown), or was written by an engine newer than the pin. `hcp://` sources wait for the HCP adapter |
+| `reconstruct` | `scope.resourceGroups` is set | the list is empty. A missing `scope.subscription` is only a note (`--subscription` supplies it) |
+| `defer` | none | never; `defer` stops at `planned` |
+
+- Passing → `planned`; otherwise → `blocked` with the reason. A re-run of a planned workspace checks again (idempotent). A failed re-check **revokes** `planned`: `lastGoodPhase` becomes `discovered`, so `target` cannot step past the block.
+- **Strategy change.** `--strategy` takes exactly one `--workspace`. It is the one way a workspace goes backwards (§3.1). It sets the strategy and resets the status to `discovered`, then plans as above.
+  - It fills `container` and `key` only when they are empty, with the same defaults as `discover`.
+  - It is refused for a `verified` workspace.
+  - Work already done in the target, such as pushed state or applied imports, is not undone. The next command's own guards decide what happens: `move` compares lineage and serial (§4.2), and `reconstruct --apply-imports` treats addresses already in state as resolved (§5).
+- Evidence (`-plan.json`) holds the strategy (and the previous one, after `--strategy`), the container and key, and the source's kind and snapshot metadata (lineage, serial, writer version, hashes). It never holds values. `--dry-run` writes nothing.
+
+**`target [--workspace <name>]... [--dry-run]`** runs in check-only mode in M1.
+- It acts on a planned workspace, a targeted one (a re-check), or one that target itself failed or blocked (`lastGoodPhase: planned`). It skips, without contacting Azure:
+  - `defer` workspaces
+  - anything past `targeted`
+  - a block a later step recorded (for example `reconstruct`'s ambiguous matches), whose reason stays
+
+  A `discovered` workspace named with `--workspace` is a usage error: run `plan` first.
+- A failed re-check **revokes** `targeted`: `lastGoodPhase` becomes `planned`, so `move` and `reconstruct` cannot step past the block.
+- For each workspace it makes one data-plane call with Entra ID (`DefaultAzureCredential`, so `az login` works): list blobs in `<storageAccount>/<container>` with prefix `key`, at most one result. That proves the container exists and the credential holds a data-plane read role (an ARM existence check would not, with shared keys off). It also says whether the key blob already exists and whether it is leased.
+- The only storage access the code has is one `List` method, with no method to write, lease or delete (a test checks this). Nothing is created.
+
+| Result | Phase |
+|---|---|
+| listed | `targeted`, with notes when the key already exists or is leased |
+| `ContainerNotFound` | `blocked`: create the container (provisioning is `target --apply`, M2) |
+| `AuthorizationPermissionMismatch` | `blocked`: grant a data-plane role (Storage Blob Data Reader to list; the backend needs Contributor) |
+| `AuthorizationFailure` | `blocked`: a network rule or a missing role |
+| account name doesn't resolve | `blocked` |
+| any other service error | `failed`, with the status and error code only; the response body is not quoted |
+| no credential, a transport error, or a cancelled context | exit `1`, nothing recorded (the error says nothing about the target) |
+
+- **Unverified**, and listed as such in every result: write and lease access, and access for `target.identity.clientId`. The check runs as whoever runs groundstate, so it says nothing about the pipeline identity. Checking that identity's role assignments comes with M2.
+- Evidence (`-target.json`) records the mode (`check-only`), the account, the credential type and `AZURE_CLIENT_ID` when set. It holds no tokens. `--dry-run` checks but records nothing. `target` changes only the `status` of the workspaces it checks.
+
+Sandbox-checked 2026-12-13 on Terraform 1.13.3 and OpenTofu 1.13.11. The storage account had shared keys off, and the operator had Storage Blob Data Contributor. Everything was deleted afterwards. Each engine took one `move` workspace (a local-backend backup) and one `reconstruct` workspace (a resource group and a user-assigned identity) from `discover` to **`verified`** with no phase edited by hand:
+- `plan` blocked the reconstruct workspace until `scope.resourceGroups` was added, then planned it.
+- `target` blocked both on `ContainerNotFound`. After the containers were created, a re-run recorded `targeted`.
+- `move` → `rewrite` → `verify run`, and `reconstruct` → `--apply-imports` (2 imports) → `rewrite` → `verify run`, all reached `verified`.
+- A `target` re-run after `verified` skipped both workspaces without contacting Azure.
+- No state value appeared in evidence.
+
+Separately:
+- An existing key was reported as existing.
+- An account name that doesn't resolve was `blocked`.
+- A container name deleted seconds earlier stayed `ContainerNotFound`, because Azure briefly refuses to recreate it and `az storage container create` returns `created: false` without failing. `target` correctly did not pass it.
+
 ## 5. Reconstruct algorithm (v1)
 
 Builds on proposed [ADR-0007](adr/0007-azure-type-mapping-via-aztft.md). `groundstate reconstruct --workspace <w> --checkout <dir> --subscription <id> [--dry-run]` runs steps 1–4. `--apply-imports`, the one apply ADR-0004 allows, comes in its own change.
@@ -590,7 +645,7 @@ Results:
 - A tag added to the resource group in Azure after the backup made `verify` fail with exit 2, naming `azurerm_resource_group.app`. This is the stale-backup safety net.
 
 Gaps found:
-- Nothing advances `discovered` → `targeted` or creates the container; both were done by hand (`plan`/`target`, M2).
+- Nothing advanced `discovered` → `targeted` or created the container; both were done by hand. `plan` and check-only `target` now cover the phases (§4.7). Creating the container is still manual (`target --apply`, M2).
 - A comment above the replaced block ("State lives in HCP Terraform.") was kept and is now false.
 - `discover` named the container after the workspace (`payments-prod`); the spec example uses a shared container with per-workspace keys (open decision).
 

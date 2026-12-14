@@ -200,8 +200,8 @@ func TestContainerName(t *testing.T) {
 		"_x_":                   "x-tf",
 		strings.Repeat("a", 90): strings.Repeat("a", 63),
 	} {
-		if got := containerName(in); got != want {
-			t.Errorf("containerName(%q) = %q, want %q", in, got, want)
+		if got := ContainerName(in); got != want {
+			t.Errorf("ContainerName(%q) = %q, want %q", in, got, want)
 		}
 	}
 }
