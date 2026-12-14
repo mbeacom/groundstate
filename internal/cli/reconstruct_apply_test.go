@@ -269,3 +269,56 @@ func TestApplyImportsRefusals(t *testing.T) {
 		}
 	})
 }
+
+// Evidence and manifest never carry state values, even when the state
+// read feeds the result (the id mismatch puts state ids in Pending).
+func TestApplyImportsEvidenceHasNoStateValues(t *testing.T) {
+	mpath, co, w, f := setupApply(t, rgTF, rgLive)
+	f.state = stateJSON(t, map[string]string{"azurerm_resource_group.app": "/subscriptions/" + testSub + "/resourceGroups/rg-other"})
+	if code, _, _ := run(t, applyArgs(mpath, co, w.Name)...); code != 3 {
+		t.Fatalf("exit %d", code)
+	}
+	man, _ := os.ReadFile(mpath)
+	m, _ := manifest.Load(mpath)
+	ev, err := os.ReadFile(filepath.Join(filepath.Dir(mpath), filepath.FromSlash(m.Workspaces[0].Status.Evidence)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(ev), "rg-other") || !strings.Contains(string(ev), `"inState"`) {
+		t.Fatalf("evidence lacks the state id it should record:\n%s", ev)
+	}
+	if strings.Contains(string(ev)+string(man), "hunter2") {
+		t.Fatal("a state attribute value leaked")
+	}
+}
+
+// After imports are applied, a plain run (which can't read state) must not
+// undo the result.
+func TestPlainReconstructAfterApply(t *testing.T) {
+	t.Run("reconstructed: refused", func(t *testing.T) {
+		mpath, co, w, _ := setupApply(t, rgTF, rgLive, "import_only.json", "clean.json")
+		if code, out, errs := run(t, applyArgs(mpath, co, w.Name)...); code != 0 {
+			t.Fatalf("exit %d\n%s%s", code, out, errs)
+		}
+		code, _, errs := run(t, "reconstruct", "--manifest", mpath, "--checkout", co, "--workspace", w.Name, "--subscription", testSub)
+		if code != 1 || !strings.Contains(errs, "already reconstructed") {
+			t.Fatalf("exit %d\n%s", code, errs)
+		}
+		if m, _ := manifest.Load(mpath); m.Workspaces[0].Status.Phase != manifest.PhaseReconstructed {
+			t.Fatal("phase changed")
+		}
+	})
+	t.Run("failed apply: a clean plain run returns to targeted", func(t *testing.T) {
+		mpath, co, w, _ := setupApply(t, rgTF, rgLive, "dirty.json")
+		if code, _, _ := run(t, applyArgs(mpath, co, w.Name)...); code != 2 {
+			t.Fatalf("exit %d", code)
+		}
+		if code, out, errs := run(t, "reconstruct", "--manifest", mpath, "--checkout", co, "--workspace", w.Name, "--subscription", testSub); code != 0 {
+			t.Fatalf("exit %d\n%s%s", code, out, errs)
+		}
+		m, _ := manifest.Load(mpath)
+		if st := m.Workspaces[0].Status; st.Phase != manifest.PhaseTargeted || st.Reason != "" {
+			t.Fatalf("status %+v", st)
+		}
+	})
+}

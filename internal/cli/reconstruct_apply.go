@@ -83,13 +83,18 @@ func reconstructApply(ctx context.Context, cmd *cobra.Command, g *globals, o *re
 	ev.Apply = ae
 
 	phase, outcome := manifest.PhaseFailed, verify.OutcomeFailed
+	var rmErr error
 	err = func() error {
 		cfg := azure.BackendConfig{StorageAccount: m.Target.Backend.StorageAccount, Container: ws.Container, Key: ws.Key}
 		ovr := filepath.Join(dir, BackendOverrideFile)
 		if err := os.WriteFile(ovr, append([]byte(overrideMarker), azure.BackendHCL(cfg)...), 0o600); err != nil {
 			return err
 		}
-		defer os.Remove(ovr)
+		defer func() {
+			if err := os.Remove(ovr); err != nil && !errors.Is(err, os.ErrNotExist) {
+				rmErr = err
+			}
+		}()
 
 		var engineOut io.Writer = io.Discard
 		if o.showEngine {
@@ -158,6 +163,12 @@ func reconstructApply(ctx context.Context, cmd *cobra.Command, g *globals, o *re
 	}
 	if err != nil {
 		return "", "", toolErr("workspace %q: %v", ws.Name, err)
+	}
+	if rmErr != nil {
+		// Never report done while the module still points at the target
+		// through a file nobody reviewed.
+		phase, outcome = manifest.PhaseFailed, verify.OutcomeFailed
+		ae.Reason += "; " + BackendOverrideFile + " could not be removed: remove it by hand"
 	}
 	ae.LeftChanged = changedPaths(ctx, dir)
 

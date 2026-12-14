@@ -245,3 +245,42 @@ func TestConfirmedIgnoresStrongMatches(t *testing.T) {
 		t.Fatalf("%+v", r.Matches)
 	}
 }
+
+func TestPendingWithState(t *testing.T) {
+	r := Result{
+		Matches: []Match{
+			{Address: "azurerm_key_vault.a", ID: "/kv/a", ImportID: "/kv/a", Rule: RuleName},
+			{Address: "azurerm_key_vault.b", ID: "/kv/b", ImportID: "/kv/b", Rule: RuleUniqueType, Inferred: true},
+			{Address: "azurerm_key_vault.c", ID: "/kv/c", ImportID: "/kv/c", Rule: RuleName},
+		},
+		Gaps:     []Unmatched{{Address: "random_password.p"}, {Address: "random_password.q"}},
+		Missing:  []Unmatched{{Address: "azurerm_subnet.dyn"}},
+		Resolved: []Resolution{{Address: "azurerm_key_vault.mine", ID: "/kv/mine", At: "i.tf:1"}},
+	}
+	addrs := func(us []Unmatched) string {
+		var s []string
+		for _, u := range us {
+			s = append(s, u.Address)
+		}
+		return strings.Join(s, ",")
+	}
+	if got := addrs(r.Pending(nil)); got != "azurerm_key_vault.b,azurerm_subnet.dyn,random_password.p,random_password.q" {
+		t.Fatalf("no state: %s", got)
+	}
+	inState := map[string]string{
+		"azurerm_key_vault.b":     "/KV/B", // case differs only: same resource
+		"azurerm_key_vault.c":     "/kv/other",
+		"random_password.p":       "x",
+		`azurerm_subnet.dyn["a"]`: "/s/a",
+		"azurerm_key_vault.mine":  "/kv/theirs",
+	}
+	got := r.Pending(inState)
+	if addrs(got) != "azurerm_key_vault.c,azurerm_key_vault.mine,random_password.q" {
+		t.Fatalf("with state: %s", addrs(got))
+	}
+	for _, u := range got[:2] {
+		if !strings.Contains(u.Reason, "already tracks") {
+			t.Fatalf("%+v", u)
+		}
+	}
+}

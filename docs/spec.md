@@ -499,7 +499,10 @@ Builds on proposed [ADR-0007](adr/0007-azure-type-mapping-via-aztft.md). `ground
       - `import-only`: apply **that file** (`apply <planfile>`, lock held). No re-plan comes between classify and apply, and both engines reject a saved plan whose state has since changed ("Saved plan is stale", verified).
       - Anything else, including a `create` from a gap or an excluded address: `failed`, nothing applied.
    5. **Re-plan; it must be `clean`.** Then the workspace is `reconstructed`. An apply that left a diff, or a failed apply, is `failed`. State may then hold some imports, and a re-run picks them up through step 3.
-   6. **Report leftovers.** Paths left changed (typically a `.terraform.lock.hcl` that init created) are listed for review.
+   6. **Report leftovers.** Paths left changed are listed for review, typically a `.terraform.lock.hcl` that init created. The next command that needs a clean tree (`rewrite`, or another apply) refuses until it is committed or discarded.
+   7. **Plain re-runs.** A plain `reconstruct` (no flag) can't read the target state, so it refuses a `reconstructed` workspace. After a `failed` apply, a clean plain run returns the workspace to its last good phase.
+
+   The override is [ADR-0009](adr/0009-bind-the-target-backend-for-import-with-a-temporary-override-file-before-rewrite.md) (proposed). The alternative is reordering the phases so `rewrite` runs first.
 
    Evidence holds addresses, IDs, classifications and engine stages, never state values or engine output.
 

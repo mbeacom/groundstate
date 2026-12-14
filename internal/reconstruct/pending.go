@@ -43,6 +43,14 @@ func (r Result) Pending(inState map[string]string) []Unmatched {
 			out = append(out, Unmatched{Address: m.Address, Type: m.Type, Candidates: []string{m.ImportID}, Reason: "inferred (" + string(m.Rule) + "): confirm it by uncommenting"})
 		}
 	}
+	// Your own import blocks hit the same hazard: if state already tracks
+	// another ID at that address, the engine ignores your block.
+	for _, x := range r.Resolved {
+		if id, ok := inState[x.Address]; ok && x.ID != "" && id != "" && !strings.EqualFold(id, x.ID) {
+			out = append(out, Unmatched{Address: x.Address, Candidates: []string{x.ID},
+				Reason: fmt.Sprintf("the target state already tracks %s here, but your import block at %s uses %s. The engine ignores an import for a managed address, so resolve this by hand", id, x.At, x.ID)})
+		}
+	}
 	for _, group := range [][]Unmatched{r.Ambiguous, r.Missing, r.Gaps} {
 		for _, u := range group {
 			if !in(u.Address) {

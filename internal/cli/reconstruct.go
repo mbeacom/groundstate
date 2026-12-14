@@ -174,6 +174,11 @@ func runReconstruct(ctx context.Context, cmd *cobra.Command, g *globals, o *reco
 		if err := manifest.CheckTransition(ws.Strategy, ws.Status, manifest.PhaseReconstructed); err != nil {
 			return toolErr("workspace %q cannot be reconstructed now: %w", name, err)
 		}
+		// Once imports are applied, only the target state can say what is
+		// settled; a plain run, which can't read it, must not undo that.
+		if !o.apply && ws.Status.Phase == manifest.PhaseReconstructed {
+			return toolErr("workspace %q is already reconstructed: re-check with --apply-imports, which reads the target state", name)
+		}
 		if ws.Scope == nil || len(ws.Scope.ResourceGroups) == 0 {
 			return toolErr("workspace %q has no scope.resourceGroups; reconstruct never scans a whole subscription", name)
 		}

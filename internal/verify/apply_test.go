@@ -97,7 +97,7 @@ func TestApplyImportsUnclassifiable(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(f.applied) != 0 || res.Done {
+	if len(f.applied) != 0 || res.Done || !strings.Contains(res.Reason, "could not be classified") {
 		t.Fatalf("%+v applied=%v", res, f.applied)
 	}
 }
