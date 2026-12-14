@@ -283,7 +283,7 @@ func Build(configs []Config, all []Backup, manifestDir, engineVersion string, ex
 		}
 		c := cs[0]
 		cand := Candidate{Name: name}
-		w := manifest.Workspace{Name: name, Repo: c.Repo, Path: c.Path, Container: containerName(name), Key: DefaultKey,
+		w := manifest.Workspace{Name: name, Repo: c.Repo, Path: c.Path, Container: ContainerName(name), Key: DefaultKey,
 			Status: manifest.Status{Phase: manifest.PhaseDiscovered}}
 		cand.Considered = backups[name]
 		chosen, strategy, warns := choose(backups[name], engineVersion)
@@ -396,9 +396,9 @@ func stateSource(manifestDir, file string) string {
 	return "file://" + file
 }
 
-// containerName derives a valid blob container name (3-63 of [a-z0-9-],
+// ContainerName derives a valid blob container name (3-63 of [a-z0-9-],
 // no leading, trailing or doubled hyphen) from a workspace name.
-func containerName(ws string) string {
+func ContainerName(ws string) string {
 	s := strings.ToLower(strings.ReplaceAll(ws, "_", "-"))
 	for strings.Contains(s, "--") {
 		s = strings.ReplaceAll(s, "--", "-")
