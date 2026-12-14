@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 
@@ -203,6 +204,9 @@ func Plan(dir string, cfg azure.BackendConfig, workspace string) (Result, error)
 		res.contents = map[string][]byte{NewFileName: azure.BackendHCL(cfg)}
 	}
 
+	for rel, after := range res.contents {
+		warnings = append(warnings, staleComments(rel, after)...)
+	}
 	res.Outcome, res.Warnings = OutcomeRewrite, warnings
 	for rel, after := range res.contents {
 		// The result must still be valid HCL before anything is written.
@@ -345,4 +349,25 @@ func literal(a *hclwrite.Attribute) (string, bool) {
 func hash(b []byte) string {
 	s := sha256.Sum256(b)
 	return hex.EncodeToString(s[:])
+}
+
+// hcpMention matches comment text that refers to HCP Terraform by any of its
+// names. The acronyms need word boundaries so tfe_outputs or "tfc" inside a
+// longer word do not count.
+var hcpMention = regexp.MustCompile(`(?i)\b(hcp|terraform cloud|terraform enterprise|tfc|tfe)\b|app\.terraform\.io`)
+
+// staleComments reports, by file and line only, comments in a rewritten file
+// that mention HCP Terraform: rewrite keeps every comment, so one like "State
+// lives in HCP Terraform." stays and becomes false. Comments are the author's
+// text, so rewrite flags them rather than deleting them, and the warning never
+// quotes them (evidence stays value-free).
+func staleComments(rel string, src []byte) []string {
+	toks, _ := hclsyntax.LexConfig(src, rel, hcl.InitialPos)
+	var out []string
+	for _, t := range toks {
+		if t.Type == hclsyntax.TokenComment && hcpMention.Match(t.Bytes) {
+			out = append(out, fmt.Sprintf("%s:%d: a comment mentions HCP Terraform and may now be false; review it", rel, t.Range.Start.Line))
+		}
+	}
+	return out
 }

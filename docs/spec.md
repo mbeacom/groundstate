@@ -646,7 +646,7 @@ Results:
 
 Gaps found:
 - Nothing advanced `discovered` → `targeted` or created the container; both were done by hand. `plan` and check-only `target` now cover the phases (§4.7). Creating the container is still manual (`target --apply`, M2).
-- A comment above the replaced block ("State lives in HCP Terraform.") was kept and is now false.
+- A comment above the replaced block ("State lives in HCP Terraform.") was kept and is now false. `rewrite` now warns with the file and line of each comment in a rewritten file that names HCP Terraform (HCP, Terraform Cloud/Enterprise, TFC, TFE, app.terraform.io). It keeps the comment, which is the author's text, and the warning does not quote it.
 - `discover` named the container after the workspace (`payments-prod`); the spec example uses a shared container with per-workspace keys (open decision).
 
 ## 9. Open questions

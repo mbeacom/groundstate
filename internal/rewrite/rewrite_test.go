@@ -41,7 +41,7 @@ func TestGolden(t *testing.T) {
 		files    []string // changed or created
 		warnings int
 	}{
-		{"cloud_block", OutcomeRewrite, "replaced cloud", []string{"main.tf"}, 0},
+		{"cloud_block", OutcomeRewrite, "replaced cloud", []string{"main.tf"}, 1}, // the kept "HCP Terraform workspace binding." comment
 		{"remote_backend", OutcomeRewrite, `replaced backend "remote"`, []string{"backend.tf"}, 0},
 		{"vcs_driven", OutcomeRewrite, "added backend", []string{"versions.tf"}, 0},
 		{"no_terraform_block", OutcomeRewrite, "created backend.tf", []string{"backend.tf"}, 0},
@@ -201,5 +201,36 @@ func TestFindBinding(t *testing.T) {
 				t.Fatalf("got %+v, %v\nwant %+v", got, err, want)
 			}
 		})
+	}
+}
+
+func TestStaleComments(t *testing.T) {
+	src := []byte(`# State lives in HCP Terraform.
+terraform {
+  // see app.terraform.io/app/contoso
+  /* Terraform Cloud
+     binding */
+  required_version = ">= 1.5" # pinned
+}
+# reads tfe_outputs elsewhere; tfcx is unrelated
+data "tfe_outputs" "x" {}
+locals { note = "HCP" } # a string, not a comment, mentions it
+# TFE hostname: tfe.example.com
+`)
+	got := staleComments("main.tf", src)
+	want := []string{"main.tf:1:", "main.tf:3:", "main.tf:4:", "main.tf:11:"}
+	if len(got) != len(want) {
+		t.Fatalf("got %d warnings %q, want lines %v", len(got), got, want)
+	}
+	for i, w := range got {
+		if !strings.HasPrefix(w, want[i]) {
+			t.Errorf("warning %d = %q, want prefix %q", i, w, want[i])
+		}
+		// Evidence is value-free: the comment text is never quoted.
+		for _, leak := range []string{"State lives", "contoso", "binding */", "example.com"} {
+			if strings.Contains(w, leak) {
+				t.Errorf("warning %q quotes the comment (%q)", w, leak)
+			}
+		}
 	}
 }
