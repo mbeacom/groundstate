@@ -94,6 +94,12 @@ func TestValidateRules(t *testing.T) {
 		wantErr string // substring; empty means valid
 	}{
 		{"valid", func(m *Manifest) {}, ""},
+		{"scope subscription must be a GUID", func(m *Manifest) {
+			m.Workspaces[0].Scope = &Scope{Subscription: "prod", ResourceGroups: []string{"rg"}}
+		}, "scope.subscription must be a GUID"},
+		{"scope subscription GUID ok", func(m *Manifest) {
+			m.Workspaces[0].Scope = &Scope{Subscription: "00000000-0000-0000-0000-000000000000", ResourceGroups: []string{"rg"}}
+		}, ""},
 		{"wrong apiVersion", func(m *Manifest) { m.APIVersion = "groundstate.dev/v2" }, "apiVersion"},
 		{"engine range not allowed", func(m *Manifest) { m.Engine.Version = "~> 1.13" }, "exact X.Y.Z"},
 		{"unknown engine", func(m *Manifest) { m.Engine.Name = "pulumi" }, "terraform or tofu"},

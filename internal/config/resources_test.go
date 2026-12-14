@@ -79,3 +79,27 @@ func TestManagedResourcesDuplicateAddress(t *testing.T) {
 		}
 	}
 }
+
+// Any block with a literal name resolves as <type>.<label>.name, so a
+// subnet's virtual_network_name pins its parent. Counted blocks don't.
+func TestManagedResourcesParent(t *testing.T) {
+	r, err := ManagedResources("testdata/parent")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]Instance{}
+	for _, b := range r.Blocks {
+		for _, i := range b.Instances {
+			got[i.Address] = i
+		}
+	}
+	if g := got["azurerm_subnet.app"]; g.Parent != "vn-core" || g.ResourceGroup != "rg-net" || g.Name != "app" {
+		t.Errorf("subnet = %+v", g)
+	}
+	if g := got["azurerm_network_security_group.chained"]; g.Name != "vn-core-nsg" {
+		t.Errorf("chained name = %+v", g)
+	}
+	if g := got["azurerm_subnet.in_many"]; g.Parent != "" {
+		t.Errorf("parent from a counted block must not resolve: %+v", g)
+	}
+}

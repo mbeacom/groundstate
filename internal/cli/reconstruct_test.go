@@ -131,15 +131,17 @@ resource "azurerm_key_vault" "kv" {
 
 func TestReconstructRefuses(t *testing.T) {
 	cases := []struct {
-		name string
-		rgs  []string
-		args []string
-		pre  func(co string, w *manifest.Workspace)
-		want string
+		name  string
+		rgs   []string
+		args  []string
+		pre   func(co string, w *manifest.Workspace)
+		want  string
+		field string
 	}{
 		{name: "no scope", rgs: nil, want: "no scope.resourceGroups"},
 		{name: "empty scope", rgs: []string{}, want: "no scope.resourceGroups"},
-		{name: "no subscription", rgs: []string{"rg-app"}, args: []string{"--subscription", ""}, want: "--subscription is required"},
+		{name: "no subscription", rgs: []string{"rg-app"}, args: []string{"--subscription", ""}, want: "no subscription"},
+		{name: "flag contradicts field", rgs: []string{"rg-app"}, args: []string{"--subscription", "11111111-1111-1111-1111-111111111111"}, pre: func(co string, w *manifest.Workspace) {}, want: "contradicts scope.subscription", field: testSub},
 		{name: "bad resource group", rgs: []string{"x') | project *"}, want: "not a valid resource group name"},
 		{name: "dirty tree", rgs: []string{"rg-app"}, pre: func(co string, w *manifest.Workspace) {
 			os.WriteFile(filepath.Join(co, filepath.FromSlash(w.Path), "extra.tf"), []byte("# x\n"), 0o644)
@@ -151,6 +153,9 @@ func TestReconstructRefuses(t *testing.T) {
 	for _, c := range cases {
 		mpath, co, w, fl := setupReconstruct(t, rgTF, c.rgs)
 		fl.live = []reconstruct.Live{{ID: "/subscriptions/" + testSub + "/resourceGroups/rg-app", Name: "rg-app"}}
+		if c.field != "" {
+			setScopeSub(t, mpath, c.field)
+		}
 		if c.pre != nil {
 			c.pre(co, w)
 		}
@@ -176,5 +181,42 @@ func TestReconstructDryRunWritesNothing(t *testing.T) {
 	after, _ := os.ReadFile(mpath)
 	if _, err := os.Stat(filepath.Join(co, filepath.FromSlash(w.Path), reconstruct.ImportsFile)); err == nil || string(before) != string(after) {
 		t.Fatal("dry run wrote something")
+	}
+}
+
+func setScopeSub(t *testing.T, mpath, sub string) {
+	t.Helper()
+	m, _ := manifest.Load(mpath)
+	m.Workspaces[0].Scope.Subscription = sub
+	if err := m.Save(mpath); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// scope.subscription alone is enough; the evidence records where it came from.
+func TestReconstructSubscriptionFromManifest(t *testing.T) {
+	mpath, co, w, fl := setupReconstruct(t, rgTF, []string{"rg-app"})
+	fl.live = []reconstruct.Live{{ID: "/subscriptions/" + testSub + "/resourceGroups/rg-app", Name: "rg-app"}}
+	setScopeSub(t, mpath, testSub)
+	code, out, errs := run(t, "reconstruct", "--manifest", mpath, "--checkout", co, "--workspace", w.Name)
+	if code != 0 || len(fl.calls) != 1 || fl.calls[0].Subscription != testSub {
+		t.Fatalf("exit %d calls %+v\n%s%s", code, fl.calls, out, errs)
+	}
+	m, _ := manifest.Load(mpath)
+	b, _ := os.ReadFile(filepath.Join(filepath.Dir(mpath), filepath.FromSlash(m.Workspaces[0].Status.Evidence)))
+	if !strings.Contains(string(b), `"subscriptionFrom": "manifest"`) {
+		t.Fatalf("evidence:\n%s", b)
+	}
+}
+
+func TestResolveSubscription(t *testing.T) {
+	a, b := testSub, "11111111-1111-1111-1111-111111111111"
+	for _, c := range []struct{ field, flag, want, from string }{
+		{a, "", a, "manifest"}, {"", a, a, "flag"}, {a, strings.ToUpper(a), a, "manifest+flag"}, {a, b, "", ""}, {"", "", "", ""},
+	} {
+		sub, from, err := resolveSubscription(c.field, c.flag)
+		if sub != c.want || from != c.from || (c.want == "") != (err != nil) {
+			t.Errorf("%+v: %q %q %v", c, sub, from, err)
+		}
 	}
 }

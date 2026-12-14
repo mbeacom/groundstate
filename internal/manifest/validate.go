@@ -164,6 +164,9 @@ func (m *Manifest) Validate() error {
 		if w.Strategy == StrategyMove && err == nil && ss.Kind == StateSourceNone {
 			add("%s: strategy move needs a stateSource", at)
 		}
+		if w.Scope != nil && w.Scope.Subscription != "" && !guidRE.MatchString(w.Scope.Subscription) {
+			add("%s: scope.subscription must be a GUID", at)
+		}
 		if w.Strategy != StrategyDefer {
 			if !contNameRE.MatchString(w.Container) {
 				add("%s: container %q is not a valid blob container name", at, w.Container)

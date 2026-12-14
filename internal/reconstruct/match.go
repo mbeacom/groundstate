@@ -23,6 +23,9 @@ type Live struct {
 	Kind          string            `json:"kind,omitempty"`
 	OSType        string            `json:"osType,omitempty"`
 	Tags          map[string]string `json:"-"`
+	// subnets is a virtual network's subnet count from Resource Graph, -1
+	// when not reported; used to prove the subnet listing is complete.
+	subnets int
 }
 
 // kindFits narrows a type the Azure ID alone can't settle, using the
@@ -73,6 +76,9 @@ const (
 	RuleTag Rule = "tag"
 	// RuleNameRG: literal name and literal resource group both equal.
 	RuleNameRG Rule = "name+resource-group"
+	// RuleNameParent: a child resource (subnet) whose literal name, literal
+	// parent name and literal resource group (when set) all equal.
+	RuleNameParent Rule = "name+parent"
 	// RuleName: literal name equal, resource group not literal in config,
 	// and exactly one live resource of that type has the name.
 	RuleName Rule = "name"
@@ -301,7 +307,7 @@ func matchOf(t string, e config.Instance, p pair, rule Rule) *Match {
 	switch {
 	case rule == RuleUniqueType:
 		m.Inferred = true
-	case rule != RuleTag && !topLevel(p.live.ID):
+	case rule != RuleTag && rule != RuleNameParent && !topLevel(p.live.ID):
 		m.Inferred = true
 		notes = append(notes, "child or extension resource: its name is only unique under a parent the config doesn't pin")
 	}
@@ -315,6 +321,15 @@ func matchOf(t string, e config.Instance, p pair, rule Rule) *Match {
 	}
 	m.Note = strings.Join(notes, "; ")
 	return m
+}
+
+// parentName is the name of id's parent resource, "" if none.
+func parentName(id string) string {
+	rid, err := arm.ParseResourceID(id)
+	if err != nil || rid.Parent == nil {
+		return ""
+	}
+	return rid.Parent.Name
 }
 
 // topLevel reports whether id is a resource group, or a resource directly
@@ -376,6 +391,25 @@ func matchOne(t string, e config.Instance, pool []pair, onlyOfType bool) (*Match
 		for _, p := range pool {
 			if strings.EqualFold(p.live.Name, e.Name) {
 				named = append(named, p)
+			}
+		}
+		if e.Parent != "" {
+			var under []pair
+			for _, p := range named {
+				if strings.EqualFold(parentName(p.live.ID), e.Parent) && (e.ResourceGroup == "" || strings.EqualFold(p.live.ResourceGroup, e.ResourceGroup)) {
+					under = append(under, p)
+				}
+			}
+			switch len(under) {
+			case 1:
+				return matchOf(t, e, under[0], RuleNameParent), nil
+			case 0:
+				if len(named) > 0 {
+					return nil, un(fmt.Sprintf("a live resource has this name, but not under %q", e.Parent), named)
+				}
+				return nil, gone(reasonNotFound(e))
+			default:
+				return nil, un("several live resources have this name under the same parent", under)
 			}
 		}
 		if e.ResourceGroup != "" {

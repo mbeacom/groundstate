@@ -25,16 +25,18 @@ const ReconstructEvidenceSchema = "groundstate.dev/evidence/reconstruct/v1alpha1
 // ReconstructEvidence records addresses, IDs and rules; never tags or
 // resource properties.
 type ReconstructEvidence struct {
-	Schema       string             `json:"schema"`
-	Workspace    string             `json:"workspace"`
-	GeneratedAt  time.Time          `json:"generatedAt"`
-	Groundstate  string             `json:"groundstateVersion"`
-	Commit       string             `json:"commit,omitempty"`
-	Subscription string             `json:"subscription"`
-	Scope        []string           `json:"resourceGroups"`
-	File         string             `json:"file,omitempty"`
-	Counts       map[string]int     `json:"counts"`
-	Result       reconstruct.Result `json:"result"`
+	Schema       string    `json:"schema"`
+	Workspace    string    `json:"workspace"`
+	GeneratedAt  time.Time `json:"generatedAt"`
+	Groundstate  string    `json:"groundstateVersion"`
+	Commit       string    `json:"commit,omitempty"`
+	Subscription string    `json:"subscription"`
+	// SubscriptionFrom is "manifest", "flag" or "manifest+flag".
+	SubscriptionFrom string             `json:"subscriptionFrom"`
+	Scope            []string           `json:"resourceGroups"`
+	File             string             `json:"file,omitempty"`
+	Counts           map[string]int     `json:"counts"`
+	Result           reconstruct.Result `json:"result"`
 }
 
 // reconstructLister builds the live-resource lister; tests replace it.
@@ -72,7 +74,7 @@ func newReconstructCmd(g *globals) *cobra.Command {
 	f := cmd.Flags()
 	f.StringArrayVar(&o.workspaces, "workspace", nil, "workspace to reconstruct (repeatable; required)")
 	f.StringVar(&o.checkout, "checkout", "", "local clone of the workspaces' repo (required)")
-	f.StringVar(&o.subscription, "subscription", "", "subscription holding the workspace's resource groups (required; the manifest's backend subscription is not assumed)")
+	f.StringVar(&o.subscription, "subscription", "", "subscription holding the workspaces' resource groups, when scope.subscription is not set (must agree with it when it is; the backend's subscription is never assumed)")
 	f.BoolVar(&o.dryRun, "dry-run", false, "print the imports file and the report; write nothing")
 	return cmd
 }
@@ -86,9 +88,6 @@ func runReconstruct(ctx context.Context, cmd *cobra.Command, g *globals, o *reco
 	}
 	if o.checkout == "" {
 		return toolErr("--checkout is required")
-	}
-	if o.subscription == "" {
-		return toolErr("--subscription is required")
 	}
 	unlock, err := manifest.Lock(g.manifest)
 	if err != nil {
@@ -105,6 +104,7 @@ func runReconstruct(ctx context.Context, cmd *cobra.Command, g *globals, o *reco
 		ws    *manifest.Workspace
 		dir   string
 		scope reconstruct.Scope
+		from  string
 		res   config.Resources
 	}
 	var jobs []job
@@ -129,7 +129,11 @@ func runReconstruct(ctx context.Context, cmd *cobra.Command, g *globals, o *reco
 		if ws.Scope == nil || len(ws.Scope.ResourceGroups) == 0 {
 			return toolErr("workspace %q has no scope.resourceGroups; reconstruct never scans a whole subscription", name)
 		}
-		scope := reconstruct.Scope{Subscription: o.subscription, ResourceGroups: ws.Scope.ResourceGroups}
+		sub, from, err := resolveSubscription(ws.Scope.Subscription, o.subscription)
+		if err != nil {
+			return toolErr("workspace %q: %v", name, err)
+		}
+		scope := reconstruct.Scope{Subscription: sub, ResourceGroups: ws.Scope.ResourceGroups}
 		if _, err := reconstruct.Query(scope); err != nil {
 			return toolErr("workspace %q: %v", name, err)
 		}
@@ -144,7 +148,7 @@ func runReconstruct(ctx context.Context, cmd *cobra.Command, g *globals, o *reco
 		if err != nil {
 			return toolErr("workspace %q: read config: %v", name, err)
 		}
-		jobs = append(jobs, job{ws, dir, scope, res})
+		jobs = append(jobs, job{ws, dir, scope, from, res})
 	}
 
 	lister, err := reconstructLister()
@@ -194,7 +198,7 @@ func runReconstruct(ctx context.Context, cmd *cobra.Command, g *globals, o *reco
 		t := now()
 		ev := ReconstructEvidence{Schema: ReconstructEvidenceSchema, Workspace: j.ws.Name, GeneratedAt: t.UTC(),
 			Groundstate: Version, Commit: gitOutput(ctx, j.dir, "rev-parse", "HEAD"), Subscription: j.scope.Subscription,
-			Scope: j.scope.ResourceGroups, File: rel, Counts: counts, Result: r}
+			SubscriptionFrom: j.from, Scope: j.scope.ResourceGroups, File: rel, Counts: counts, Result: r}
 		evRel, err := evidence.Write(root, j.ws.Name, "reconstruct", t, ev)
 		if err != nil {
 			return toolErr("workspace %q: write evidence: %w", j.ws.Name, err)
@@ -262,4 +266,23 @@ func printReport(w interface{ Write([]byte) (int, error) }, r reconstruct.Result
 	for _, n := range r.Incomplete {
 		fmt.Fprintf(w, "  note: %s\n", n)
 	}
+}
+
+// resolveSubscription picks the scope's subscription: the manifest field,
+// the flag, or both when they agree. A contradiction is an error, since one
+// flag across workspaces in different subscriptions would silently scan the
+// wrong place.
+func resolveSubscription(field, flag string) (sub, from string, err error) {
+	switch {
+	case field != "" && flag != "":
+		if !strings.EqualFold(field, flag) {
+			return "", "", fmt.Errorf("--subscription %s contradicts scope.subscription %s", flag, field)
+		}
+		return field, "manifest+flag", nil
+	case field != "":
+		return field, "manifest", nil
+	case flag != "":
+		return flag, "flag", nil
+	}
+	return "", "", errors.New("no subscription: set scope.subscription or pass --subscription")
 }

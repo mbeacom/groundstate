@@ -215,6 +215,31 @@ func TestMatchCorpus(t *testing.T) {
 			want: outcome{ambiguous: []string{"azurerm_subnet.s"}, orphans: 2},
 		},
 		{
+			name: "subnet pinned by its VNet: strong match among same-named subnets",
+			cfg:  []config.ResourceBlock{blk("azurerm_subnet", "s", config.Instance{Name: "default", ResourceGroup: "rg-a", Parent: "vn-b"})},
+			live: []Live{
+				{ID: resID("rg-a", "Microsoft.Network/virtualNetworks", "vn-a") + "/subnets/default", Name: "default", ResourceGroup: "rg-a"},
+				{ID: resID("rg-a", "Microsoft.Network/virtualNetworks", "vn-b") + "/subnets/default", Name: "default", ResourceGroup: "rg-a"},
+			},
+			want: outcome{matched: map[string]Rule{"azurerm_subnet.s": RuleNameParent}, orphans: 1},
+		},
+		{
+			name: "subnet pinned to a VNet that lacks it: never falls back",
+			cfg:  []config.ResourceBlock{blk("azurerm_subnet", "s", config.Instance{Name: "default", ResourceGroup: "rg-a", Parent: "vn-c"})},
+			live: []Live{
+				{ID: resID("rg-a", "Microsoft.Network/virtualNetworks", "vn-a") + "/subnets/default", Name: "default", ResourceGroup: "rg-a"},
+			},
+			want: outcome{ambiguous: []string{"azurerm_subnet.s"}, orphans: 1},
+		},
+		{
+			name: "pinned parent in the wrong resource group: never matched",
+			cfg:  []config.ResourceBlock{blk("azurerm_subnet", "s", config.Instance{Name: "default", ResourceGroup: "rg-x", Parent: "vn-a"})},
+			live: []Live{
+				{ID: resID("rg-a", "Microsoft.Network/virtualNetworks", "vn-a") + "/subnets/default", Name: "default", ResourceGroup: "rg-a"},
+			},
+			want: outcome{ambiguous: []string{"azurerm_subnet.s"}, orphans: 1},
+		},
+		{
 			name: "incomplete module read: no unique-type inference",
 			inc:  []string{"module \"x\""},
 			cfg:  []config.ResourceBlock{blk("azurerm_key_vault", "kv", config.Instance{})},
@@ -328,6 +353,14 @@ func TestRenderCommentsOutInferred(t *testing.T) {
 	}
 	if strings.Count(string(out), "# INFERRED") != 2 {
 		t.Fatalf("render:\n%s", out)
+	}
+}
+
+func TestNameParentIsNotInferred(t *testing.T) {
+	r := MatchResources(config.Resources{Blocks: []config.ResourceBlock{blk("azurerm_subnet", "s", config.Instance{Name: "default", ResourceGroup: "rg-a", Parent: "vn-a"})}},
+		[]Live{{ID: resID("rg-a", "Microsoft.Network/virtualNetworks", "vn-a") + "/subnets/default", Name: "default", ResourceGroup: "rg-a"}}, Aztft{})
+	if len(r.Matches) != 1 || r.Matches[0].Inferred || r.Matches[0].Rule != RuleNameParent {
+		t.Fatalf("%+v", r.Matches)
 	}
 }
 
