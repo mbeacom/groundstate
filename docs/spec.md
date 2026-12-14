@@ -451,6 +451,18 @@ These two commands take a workspace from `discovered` to `targeted`, so no phase
 - **Unverified**, and listed as such in every result: write and lease access, and access for `target.identity.clientId`. The check runs as whoever runs groundstate, so it says nothing about the pipeline identity. Checking that identity's role assignments comes with M2.
 - Evidence (`-target.json`) records the mode (`check-only`), the account, the credential type and `AZURE_CLIENT_ID` when set. It holds no tokens. `--dry-run` checks but records nothing. `target` changes only the `status` of the workspaces it checks.
 
+Sandbox-checked 2026-12-13 on Terraform 1.13.3 and OpenTofu 1.13.11. The storage account had shared keys off, and the operator had Storage Blob Data Contributor. Everything was deleted afterwards. Each engine took one `move` workspace (a local-backend backup) and one `reconstruct` workspace (a resource group and a user-assigned identity) from `discover` to **`verified`** with no phase edited by hand:
+- `plan` blocked the reconstruct workspace until `scope.resourceGroups` was added, then planned it.
+- `target` blocked both on `ContainerNotFound`. After the containers were created, a re-run recorded `targeted`.
+- `move` → `rewrite` → `verify run`, and `reconstruct` → `--apply-imports` (2 imports) → `rewrite` → `verify run`, all reached `verified`.
+- A `target` re-run after `verified` skipped both workspaces without contacting Azure.
+- No state value appeared in evidence.
+
+Separately:
+- An existing key was reported as existing.
+- An account name that doesn't resolve was `blocked`.
+- A container name deleted seconds earlier stayed `ContainerNotFound`, because Azure briefly refuses to recreate it and `az storage container create` returns `created: false` without failing. `target` correctly did not pass it.
+
 ## 5. Reconstruct algorithm (v1)
 
 Builds on proposed [ADR-0007](adr/0007-azure-type-mapping-via-aztft.md). `groundstate reconstruct --workspace <w> --checkout <dir> --subscription <id> [--dry-run]` runs steps 1–4. `--apply-imports`, the one apply ADR-0004 allows, comes in its own change.
