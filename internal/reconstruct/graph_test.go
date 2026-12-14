@@ -47,3 +47,35 @@ func TestRows(t *testing.T) {
 		t.Fatal("row without id accepted")
 	}
 }
+
+func TestCheckSubnets(t *testing.T) {
+	vn := Live{ID: resID("rg", "Microsoft.Network/virtualNetworks", "vn"), subnets: 2}
+	sn := func(n string) Live { return Live{ID: vn.ID + "/subnets/" + n, subnets: -1} }
+	empty := Live{ID: resID("rg", "Microsoft.Network/virtualNetworks", "vn-empty"), subnets: -1}
+	if err := checkSubnets([]Live{vn, sn("a"), sn("b"), empty}); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkSubnets([]Live{vn, sn("a"), empty}); err == nil {
+		t.Fatal("a missing subnet passed")
+	}
+	if err := checkSubnets([]Live{sn("a")}); err == nil {
+		t.Fatal("subnet of an unlisted network passed")
+	}
+	big := vn
+	big.subnets = maxSubnets + 1
+	if err := checkSubnets([]Live{big}); err == nil {
+		t.Fatal("over the mv-expand limit passed")
+	}
+}
+
+func TestQuerySubnetLeg(t *testing.T) {
+	q, _ := Query(Scope{Subscription: "00000000-0000-0000-0000-000000000000", ResourceGroups: []string{"rg"}})
+	for _, want := range []string{"mv-expand subnet = properties.subnets limit 2000", "subnets = long(null)", "subnets = array_length(properties.subnets)"} {
+		if !strings.Contains(q, want) {
+			t.Errorf("query lacks %q", want)
+		}
+	}
+	if strings.Contains(q, "int(null)") {
+		t.Error("int(null) splits the subnets column (found live)")
+	}
+}

@@ -23,6 +23,15 @@ type Instance struct {
 	// empty when they depend on variables, data sources or other resources.
 	Name          string `json:"name,omitempty"`
 	ResourceGroup string `json:"resourceGroup,omitempty"`
+	// Parent is the literal name of the parent resource for child types
+	// (ParentAttr), such as a subnet's virtual network.
+	Parent string `json:"parent,omitempty"`
+}
+
+// ParentAttr names, for child resource types, the argument holding the
+// parent's name. A child matches strongly only when this pins the parent.
+var ParentAttr = map[string]string{
+	"azurerm_subnet": "virtual_network_name",
 }
 
 // ResourceBlock is a managed resource block, with its instances expanded
@@ -150,29 +159,48 @@ func ManagedResources(dir string) (Resources, error) {
 		}
 	}
 
-	// Resource groups with a literal name and no count/for_each, so
-	// azurerm_resource_group.<label>.name resolves.
-	rgs := map[string]cty.Value{}
-	base := &hcl.EvalContext{Variables: map[string]cty.Value{"local": cty.ObjectVal(locals)}, Functions: staticFuncs}
-	for _, b := range blocks {
-		if b.Labels[0] != "azurerm_resource_group" || b.Body.Attributes["count"] != nil || b.Body.Attributes["for_each"] != nil {
-			continue
-		}
-		if a := b.Body.Attributes["name"]; a != nil {
-			if v, ok := literal(a.Expr, base); ok && v.Type() == cty.String {
-				rgs[b.Labels[1]] = cty.ObjectVal(map[string]cty.Value{"name": v})
-			}
-		}
-	}
-	vars := map[string]cty.Value{"local": cty.ObjectVal(locals)}
-	if len(rgs) > 0 {
-		vars["azurerm_resource_group"] = cty.ObjectVal(rgs)
-	}
-
 	declared := map[string]int{}
 	for _, b := range blocks {
 		declared[b.Labels[0]+"."+b.Labels[1]]++
 	}
+
+	// <type>.<label>.name resolves for any block with a literal name and no
+	// count/for_each (declared once, not overridden), iteratively so a name
+	// may use another block's name.
+	names := map[string]map[string]cty.Value{}
+	varsOf := func() map[string]cty.Value {
+		v := map[string]cty.Value{"local": cty.ObjectVal(locals)}
+		for t, labels := range names {
+			v[t] = cty.ObjectVal(labels)
+		}
+		return v
+	}
+	for changed := true; changed; {
+		changed = false
+		ctx := &hcl.EvalContext{Variables: varsOf(), Functions: staticFuncs}
+		for _, b := range blocks {
+			t, l := b.Labels[0], b.Labels[1]
+			if _, done := names[t][l]; done {
+				continue
+			}
+			if b.Body.Attributes["count"] != nil || b.Body.Attributes["for_each"] != nil || declared[t+"."+l] > 1 || overridden[t+"."+l] != "" {
+				continue
+			}
+			a := b.Body.Attributes["name"]
+			if a == nil {
+				continue
+			}
+			if v, ok := literal(a.Expr, ctx); ok && v.Type() == cty.String {
+				if names[t] == nil {
+					names[t] = map[string]cty.Value{}
+				}
+				names[t][l] = cty.ObjectVal(map[string]cty.Value{"name": v})
+				changed = true
+			}
+		}
+	}
+	vars := varsOf()
+
 	for _, b := range blocks {
 		rb := ResourceBlock{Type: b.Labels[0], Label: b.Labels[1], File: fileOf[b], Line: b.TypeRange.Start.Line}
 		addr := rb.Type + "." + rb.Label
@@ -196,6 +224,7 @@ func ManagedResources(dir string) (Resources, error) {
 				Address:       addr + suffix,
 				Name:          literalString(b.Body.Attributes["name"], c),
 				ResourceGroup: literalString(b.Body.Attributes["resource_group_name"], c),
+				Parent:        literalString(b.Body.Attributes[ParentAttr[rb.Type]], c),
 			})
 		}
 		switch {

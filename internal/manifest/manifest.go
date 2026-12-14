@@ -104,6 +104,9 @@ type Workspace struct {
 }
 
 type Scope struct {
+	// Subscription holds ResourceGroups. Optional: --subscription supplies
+	// it otherwise. It is never defaulted to the backend's subscription.
+	Subscription   string   `yaml:"subscription,omitempty"`
 	ResourceGroups []string `yaml:"resourceGroups,omitempty"`
 }
 

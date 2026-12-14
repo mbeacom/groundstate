@@ -73,6 +73,7 @@ workspaces:
     container: payments-core
     key: prod.terraform.tfstate
     scope:             # used by reconstruct only
+      subscription: 00000000-0000-0000-0000-000000000000  # optional; or --subscription
       resourceGroups: [rg-payments-prod]
     status:
       phase: verified  # see §3.1 for the phase graph
@@ -416,14 +417,17 @@ Sandbox-checked 2026-12-13, with an app registration (`app.terraform.io` trust a
 
 Builds on proposed [ADR-0007](adr/0007-azure-type-mapping-via-aztft.md). `groundstate reconstruct --workspace <w> --checkout <dir> --subscription <id> [--dry-run]` runs steps 1–4. `--apply-imports`, the one apply ADR-0004 allows, comes in its own change.
 
-- **Scope:** the workspace's `scope.resourceGroups` in `--subscription`. Both are required. An empty scope is refused, never widened, and the backend's subscription is not assumed.
+- **Scope:** the workspace's `scope.resourceGroups`, in `scope.subscription` or `--subscription`.
+  - If both are set they must agree. One flag across workspaces in different subscriptions would otherwise scan the wrong place.
+  - One of them is required. An empty scope is refused, never widened, and the backend's subscription is never assumed.
+  - Evidence records where the subscription came from.
 - **Phase:** generating imports doesn't advance the phase; applying them will. It's valid only where `reconstructed` would be next. Anything that needs a human (ambiguous, missing, inferred, gaps) records `blocked`, with counts in the reason and exit 3. A clean re-run returns a blocked workspace to its last good phase.
 - **Writing:** writing the file needs a clean git tree under the workspace path, as for `rewrite`. A re-run with an unchanged result needs neither.
 
 1. **Expected addresses** (`config.ManagedResources`): every managed resource block in the root module, read with `hclsyntax`.
-   - `name` and `resource_group_name` are kept only when they evaluate to a literal from config alone. The evaluation can use:
+   - `name`, `resource_group_name` and, for child types, the parent's name are kept only when they evaluate to a literal from config alone. Today the only child type is `azurerm_subnet` (`virtual_network_name`). The evaluation can use:
      - literal locals
-     - `azurerm_resource_group.<x>.name` of a group with a literal name
+     - `<type>.<label>.name` of any block with a literal name, declared once, with no `count`/`for_each` and no override; resolved iteratively
      - `count.index`, `each.key` and `each.value`
      - `toset`, `tolist` and `tomap`
    - **Variables are never resolved**: tfvars, the environment and HCP workspace settings can all override a default.
@@ -438,7 +442,9 @@ Builds on proposed [ADR-0007](adr/0007-azure-type-mapping-via-aztft.md). `ground
    - The `id` column is used verbatim, keeping its casing; it is never rebuilt from the lowercased `resourceGroup` column.
    - It projects `kind` and VM `osType`. When the ID maps to several types, these rule types in or out: Linux/Windows, web/function/logic app, VM OS. A contradiction is never matched. **Unverified:** the `kind` values and the `osType` projection are taken from docs, not from a live web app or VM.
    - Tags are used for matching but never serialised to evidence.
-   - **Not enumerated:** child resources (subnets, storage containers, Key Vault secrets), role assignments and other extension resources. Their addresses show as missing, and the report says why.
+   - **Subnets** come from their VNet's `properties.subnets` (`mv-expand … limit 2000`; the default limit is 128). Each VNet row projects `array_length(properties.subnets)`, and listing fails unless every VNet's subnets were all returned.
+     - Union legs must share column types: `int(null)` against a long splits the column into `subnets_int`/`subnets_long` (found live).
+   - **Not enumerated:** other child resources (storage containers, Key Vault secrets), role assignments and other extension resources. Their addresses show as missing, and the report says why.
 3. **Type mapping** (`Aztft`): `magodo/aztft` with `allowAPI=false`, so it makes no Azure calls and needs no credentials. Probed on aztft v0.3.0:
    - Most IDs map to exactly one type. A storage account maps to `azurerm_storage_account` only: the `…_queue_properties`/`…_table_properties` split needs the API.
    - Web apps and VMs map to several types (Linux/Windows, function/web/logic). The config's type picks among them, and the match carries a note. We expect a wrong pick to show as a replace in `plan`, which `verify` blocks. **Unverified:** not yet run in a sandbox.
@@ -450,11 +456,13 @@ Builds on proposed [ADR-0007](adr/0007-azure-type-mapping-via-aztft.md). `ground
    | Rule | Condition | Emitted |
    | --- | --- | --- |
    | `tag` | the live resource's `groundstate:address` tag (tag name case-insensitive) equals the address | yes |
+   | `name+parent` | child resource (subnet): literal name, literal parent name (the VNet segment of the live ID) and, when set, literal resource group all equal | yes |
    | `name+resource-group` | literal name and literal resource group both equal (case-insensitive) | yes |
    | `name` | literal name equal, resource group not literal, exactly one live resource of the type has that name | yes |
    | `unique-type` | no literal name; config has exactly one instance of the type and no unexpanded block of it; exactly one live candidate (narrowed by a literal resource group) | **commented out**, for a human to confirm |
 
-   - **Child and extension resources** match by name only as *inferred*, commented out unless tagged. That covers subnets, SQL databases, slots, diagnostic settings and subscription-scope role assignments. Their name is unique only under a parent the config doesn't pin; a subnet `default` exists in every VNet.
+   - A pinned parent with no match is missing or ambiguous, never a weaker match.
+   - **Child and extension resources** without a pinned parent match by name only as *inferred*, commented out unless tagged. That covers subnets, SQL databases, slots, diagnostic settings and subscription-scope role assignments. Their name is unique only under a parent the config doesn't pin; a subnet `default` exists in every VNet.
    - A live resource tagged for a *different* address is never claimed by a weaker rule.
    - `unique-type` is off whenever anything in the module wasn't read, because "exactly one instance in config" is then unknown.
 
@@ -473,6 +481,11 @@ Results:
 - First `plan` on a scratch copy (local backend, plan only): **dirty**. There were 4 clean imports, plus an **update** on the tagged identity (config didn't set the tag, so plan removed it) and a create for the subnet. The tag match's note now says to remove the tag after the file is written.
 - After removing the tag and writing the sixth import (the subnet) by hand: the only diff was in the sandbox config itself (`default_outbound_access_enabled`, a newer Azure default), which `verify` exists to catch.
 - With that config corrected: **`import-only`, 6 imports, 0 blocking**. Every generated import ID was right.
+
+**Subnet sandbox run (2026-12-14, same versions, deleted afterwards).** The sandbox had a group, VNet `vn-app` with subnets `default` and `data`, an empty VNet, and an identity, with the subscription taken from `scope.subscription`.
+- `reconstruct` matched **6 of 6**, both subnets by `name+parent`. Exit 0, nothing hand-written.
+- `plan`: after the same `default_outbound_access_enabled` drift in the sandbox config was fixed, **`import-only`, 6 imports, 0 blocking**.
+- Paging with page size 1 returned the same 5 rows as the default, and the subnet counts matched.
 - First live query: Resource Graph rejected `kind = ''`, because `kind` is a KQL keyword. It now uses `['kind'] = ''`, pinned by a test.
 
 **Corpus** (`internal/reconstruct/match_test.go`): 18 cases, a config-fixture end-to-end test, and render tests. Each safety rule was mutation-checked against it:
