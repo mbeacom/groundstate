@@ -167,6 +167,13 @@ func (m *Manifest) Validate() error {
 		if w.Scope != nil && w.Scope.Subscription != "" && !guidRE.MatchString(w.Scope.Subscription) {
 			add("%s: scope.subscription must be a GUID", at)
 		}
+		if w.Scope != nil {
+			for _, x := range w.Scope.Exclude {
+				if strings.TrimSpace(x) == "" || !strings.Contains(x, ".") {
+					add("%s: scope.exclude entry %q is not a resource address", at, x)
+				}
+			}
+		}
 		if w.Strategy != StrategyDefer {
 			if !contNameRE.MatchString(w.Container) {
 				add("%s: container %q is not a valid blob container name", at, w.Container)

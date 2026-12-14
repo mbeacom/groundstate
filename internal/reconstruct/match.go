@@ -99,8 +99,51 @@ type Match struct {
 	// unique-type matches, and name matches on child or extension
 	// resources, whose name is only unique under a parent the config
 	// doesn't pin (a subnet "default" exists in every virtual network).
-	Inferred bool   `json:"inferred"`
-	Note     string `json:"note,omitempty"`
+	Inferred bool `json:"inferred"`
+	// Confirmed: an inferred match a human uncommented in the previous
+	// imports file, with the same address and import ID. Emitted live.
+	Confirmed bool   `json:"confirmed,omitempty"`
+	Note      string `json:"note,omitempty"`
+}
+
+// Resolution is an address the user's own import block already covers.
+type Resolution struct {
+	Address string `json:"address"`
+	ID      string `json:"id,omitempty"`
+	At      string `json:"at"` // file:line
+	Note    string `json:"note,omitempty"`
+}
+
+// Options are the human inputs to matching.
+type Options struct {
+	// Exclude lists addresses, or block addresses (type.name) covering all
+	// their instances, that must not be imported.
+	Exclude []string
+	// UserImports are import blocks in the user's own files: their
+	// addresses are resolved, and their IDs are claimed.
+	UserImports []config.Import
+	// Confirmed are the inferred import blocks a human uncommented in the
+	// previous groundstate imports file (see Confirmations).
+	Confirmed []config.Import
+}
+
+func countPrefix(m map[string]config.Import, prefix string) int {
+	n := 0
+	for k := range m {
+		if strings.HasPrefix(k, prefix) {
+			n++
+		}
+	}
+	return n
+}
+
+func excluded(addr string, ex []string) bool {
+	for _, x := range ex {
+		if addr == x || strings.HasPrefix(addr, x+"[") {
+			return true
+		}
+	}
+	return false
 }
 
 // Unmatched is an expected address with no match, or an ambiguous one.
@@ -125,21 +168,31 @@ type Result struct {
 	Ambiguous []Unmatched `json:"ambiguous"`
 	Missing   []Unmatched `json:"missing"`
 	// Gaps are config resources reconstruct can't import from Azure at all.
-	Gaps       []Unmatched `json:"gaps"`
-	Orphans    []Orphan    `json:"orphans"`
-	Incomplete []string    `json:"incomplete,omitempty"`
+	Gaps    []Unmatched `json:"gaps"`
+	Orphans []Orphan    `json:"orphans"`
+	// Resolved addresses are covered by the user's own import blocks;
+	// Excluded ones are listed in scope.exclude. Neither is emitted.
+	Resolved []Resolution `json:"resolved,omitempty"`
+	Excluded []Unmatched  `json:"excluded,omitempty"`
+	// Warnings are human inputs that matched nothing.
+	Warnings   []string `json:"warnings,omitempty"`
+	Incomplete []string `json:"incomplete,omitempty"`
 }
 
 // Counts summarises a result.
 func (r Result) Counts() map[string]int {
-	inferred := 0
+	inferred, confirmed := 0, 0
 	for _, m := range r.Matches {
-		if m.Inferred {
+		switch {
+		case m.Confirmed:
+			confirmed++
+		case m.Inferred:
 			inferred++
 		}
 	}
-	return map[string]int{"matched": len(r.Matches) - inferred, "inferred": inferred,
-		"ambiguous": len(r.Ambiguous), "missing": len(r.Missing), "gaps": len(r.Gaps), "orphans": len(r.Orphans)}
+	return map[string]int{"matched": len(r.Matches) - inferred, "inferred": inferred, "confirmed": confirmed,
+		"ambiguous": len(r.Ambiguous), "missing": len(r.Missing), "gaps": len(r.Gaps), "orphans": len(r.Orphans),
+		"resolved": len(r.Resolved), "excluded": len(r.Excluded)}
 }
 
 type pair struct {
@@ -159,7 +212,26 @@ func tag(l Live, key string) (string, bool) {
 // Match binds expected config instances to live resources. Every match is
 // one-to-one: a live resource claimed by two addresses makes both ambiguous.
 func MatchResources(res config.Resources, live []Live, tm TypeMapper) Result {
+	return MatchWith(res, live, tm, Options{})
+}
+
+// MatchWith is MatchResources with the human inputs: exclusions, the
+// user's own import blocks, and confirmations from the previous file.
+func MatchWith(res config.Resources, live []Live, tm TypeMapper, opts Options) Result {
 	r := Result{Incomplete: append([]string(nil), res.Incomplete...)}
+	userBy := map[string]config.Import{}
+	userIDs := map[string]bool{}
+	for _, imp := range opts.UserImports {
+		userBy[imp.To] = imp
+		if imp.ID != "" {
+			userIDs[strings.ToLower(imp.ID)] = true
+		}
+	}
+	confirmed := map[string]config.Import{}
+	for _, imp := range opts.Confirmed {
+		confirmed[imp.To] = imp
+	}
+	known := map[string]bool{}
 
 	var pairs []pair
 	for _, l := range live {
@@ -172,7 +244,13 @@ func MatchResources(res config.Resources, live []Live, tm TypeMapper) Result {
 			r.Orphans = append(r.Orphans, Orphan{ID: l.ID, Reason: "no azurerm resource type"})
 			continue
 		}
+		if userIDs[strings.ToLower(l.ID)] {
+			continue // claimed by the user's own import block
+		}
 		for _, c := range cs {
+			if userIDs[strings.ToLower(c.ImportID)] {
+				continue
+			}
 			if !c.Exact {
 				if fits, known := kindFits(c.TFType, l); known {
 					if !fits {
@@ -196,28 +274,71 @@ func MatchResources(res config.Resources, live []Live, tm TypeMapper) Result {
 	}
 
 	var proposed []Match
+	unexpandedBlocks := map[string]bool{}
 	for _, b := range res.Blocks {
-		if !strings.HasPrefix(b.Type, "azurerm_") {
-			r.Gaps = append(r.Gaps, Unmatched{Address: b.Type + "." + b.Label, Type: b.Type,
-				Reason: "not an azurerm resource: reconstruct can't import it from Azure; plan will propose creating it"})
-			continue
+		blockAddr := b.Type + "." + b.Label
+		known[blockAddr] = true
+		for _, e := range b.Instances {
+			known[e.Address] = true
 		}
+		azure := strings.HasPrefix(b.Type, "azurerm_")
+		fe, hasFE := userBy[blockAddr]
+		hasFE = hasFE && fe.ForEach
 		if b.Unexpanded != "" {
-			r.Missing = append(r.Missing, Unmatched{Address: b.Type + "." + b.Label, Type: b.Type,
-				Reason: b.Unexpanded + ": instances unknown, so none are matched"})
+			unexpandedBlocks[blockAddr] = true
+			switch {
+			case excluded(blockAddr, opts.Exclude):
+				r.Excluded = append(r.Excluded, Unmatched{Address: blockAddr, Type: b.Type, Reason: "listed in scope.exclude: not imported"})
+			case hasFE:
+				r.Resolved = append(r.Resolved, Resolution{Address: blockAddr, At: fmt.Sprintf("%s:%d", fe.File, fe.Line), Note: "for_each import block: covers every instance"})
+			case !azure:
+				r.Gaps = append(r.Gaps, Unmatched{Address: blockAddr, Type: b.Type,
+					Reason: "not an azurerm resource (" + b.Unexpanded + "): reconstruct can't import it from Azure; plan will propose creating it"})
+			default:
+				reason := b.Unexpanded + ": instances unknown, so none are matched"
+				if n := countPrefix(userBy, blockAddr+"["); n > 0 {
+					reason += fmt.Sprintf("; your import blocks cover %d key(s), but whether that is all of them isn't known", n)
+				}
+				r.Missing = append(r.Missing, Unmatched{Address: blockAddr, Type: b.Type, Reason: reason})
+			}
 			continue
 		}
 		for _, e := range b.Instances {
-			var pool []pair
-			for _, p := range pairs {
-				if p.c.TFType == b.Type {
-					pool = append(pool, p)
-				}
+			if excluded(e.Address, opts.Exclude) {
+				r.Excluded = append(r.Excluded, Unmatched{Address: e.Address, Type: b.Type, Reason: "listed in scope.exclude: not imported"})
+				continue
 			}
-			// Unique-type needs to know every instance of the type, so it is
-			// off when anything in the module wasn't read.
-			only := perType[b.Type] == 1 && !unexpanded[b.Type] && len(res.Incomplete) == 0
-			m, u := matchOne(b.Type, e, pool, only)
+			var m *Match
+			var u *Unmatched
+			if azure {
+				var pool []pair
+				for _, p := range pairs {
+					if p.c.TFType == b.Type {
+						pool = append(pool, p)
+					}
+				}
+				// Unique-type needs to know every instance of the type, so it
+				// is off when anything in the module wasn't read.
+				only := perType[b.Type] == 1 && !unexpanded[b.Type] && len(res.Incomplete) == 0
+				m, u = matchOne(b.Type, e, pool, only)
+			}
+			imp, ok := userBy[e.Address]
+			if !ok && hasFE {
+				imp, ok = fe, true
+			}
+			if ok {
+				res := Resolution{Address: e.Address, ID: imp.ID, At: fmt.Sprintf("%s:%d", imp.File, imp.Line)}
+				if m != nil && imp.ID != "" && !strings.EqualFold(m.ImportID, imp.ID) {
+					res.Note = fmt.Sprintf("your import block uses %s, but reconstruct matched %s (%s)", imp.ID, m.ImportID, m.Rule)
+				}
+				r.Resolved = append(r.Resolved, res)
+				continue
+			}
+			if !azure {
+				r.Gaps = append(r.Gaps, Unmatched{Address: e.Address, Type: b.Type,
+					Reason: "not an azurerm resource: reconstruct can't import it from Azure; plan will propose creating it"})
+				continue
+			}
 			if u != nil {
 				if u.missing {
 					r.Missing = append(r.Missing, *u)
@@ -228,6 +349,17 @@ func MatchResources(res config.Resources, live []Live, tm TypeMapper) Result {
 			}
 			proposed = append(proposed, *m)
 		}
+	}
+	isKnown := func(addr string) bool {
+		if known[addr] {
+			return true
+		}
+		for blk := range unexpandedBlocks {
+			if strings.HasPrefix(addr, blk+"[") {
+				return true
+			}
+		}
+		return false
 	}
 
 	// One-to-one: a live ID claimed twice makes every claimant ambiguous.
@@ -249,8 +381,35 @@ func MatchResources(res config.Resources, live []Live, tm TypeMapper) Result {
 			continue
 		}
 		claimed[k] = true
+		if c, ok := confirmed[m.Address]; ok && m.Inferred {
+			// Only an exact repeat keeps a human's confirmation; anything
+			// else is re-commented, with the reason.
+			if c.ID == m.ImportID {
+				m.Confirmed = true
+			} else {
+				m.Note = strings.TrimPrefix(m.Note+"; previously confirmed with a different ID ("+c.ID+"), so commented out again", "; ")
+			}
+		}
 		r.Matches = append(r.Matches, m)
 	}
+	for _, imp := range opts.UserImports {
+		if !isKnown(imp.To) {
+			r.Warnings = append(r.Warnings, fmt.Sprintf("import block at %s:%d targets %s, which is not a resource in this module's config", imp.File, imp.Line, imp.To))
+		}
+	}
+	for _, x := range opts.Exclude {
+		hit := false
+		for a := range known {
+			if a == x || strings.HasPrefix(a, x+"[") {
+				hit = true
+				break
+			}
+		}
+		if !hit {
+			r.Warnings = append(r.Warnings, fmt.Sprintf("scope.exclude entry %s matches no resource in this module's config", x))
+		}
+	}
+	sort.Strings(r.Warnings)
 
 	seen := map[string]bool{}
 	for _, p := range pairs {
@@ -273,6 +432,8 @@ func MatchResources(res config.Resources, live []Live, tm TypeMapper) Result {
 		sort.Slice(s, func(i, j int) bool { return s[i].Address < s[j].Address })
 	}
 	sort.Slice(r.Orphans, func(i, j int) bool { return r.Orphans[i].ID < r.Orphans[j].ID })
+	sort.Slice(r.Resolved, func(i, j int) bool { return r.Resolved[i].Address < r.Resolved[j].Address })
+	sort.Slice(r.Excluded, func(i, j int) bool { return r.Excluded[i].Address < r.Excluded[j].Address })
 	return r
 }
 
