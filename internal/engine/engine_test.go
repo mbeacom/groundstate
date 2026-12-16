@@ -30,7 +30,7 @@ func engineUnderTest(t *testing.T) (manifest.Engine, string) {
 		}
 		t.Skipf("%s not on PATH", name)
 	}
-	out, err := exec.Command(path, "version").Output()
+	out, err := exec.Command(path, "version").Output() // nosemgrep: go.lang.security.audit.dangerous-exec-command.dangerous-exec-command -- test runs the terraform/tofu binary found on PATH, fixed args, no shell
 	if err != nil {
 		t.Fatal(err)
 	}
