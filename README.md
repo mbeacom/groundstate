@@ -2,11 +2,13 @@
 
 > Own your Terraform state. Exit a hosted IaC control plane onto plain Azure primitives — and prove you can.
 
-**Status:** private, pre-alpha. Docs-first. No code yet.
+**Status:** public, pre-alpha. Expect breaking changes. The M1 CLI works offline end to end: `discover → plan → target (check-only) → move | reconstruct → rewrite → verify`, on Terraform 1.13.3 and OpenTofu 1.13.11. HCP-mode discovery and provisioning (`target --apply`) are not built yet. To try it, follow [`docs/walkthrough.md`](docs/walkthrough.md).
+
+This is a personal project. It is not affiliated with, endorsed by, or supported by my employer.
 
 ## Why
 
-When a hosted Terraform control plane goes dark, teams that kept their state *and* their applies there cannot change production at all. The December 2026 HCP Terraform suspension (HCSEC-2026-64) made that concrete.
+When a hosted Terraform control plane goes dark, teams that kept their state *and* their applies there cannot change production at all. The December 2026 HCP Terraform suspension (HCSEC-2026-64) made that concrete. HCP Terraform was restored on December 14, 2026, but the lesson stands: an exit plan you have never run is not an exit plan.
 
 Vendor migration tools (Scalr `migrate.sh`, Spacelift `liftoff`, env0 Migration Wizard) all assume two things: the source API is reachable, and you are moving to *another vendor*. `groundstate` assumes neither.
 
@@ -18,7 +20,9 @@ Vendor migration tools (Scalr `migrate.sh`, Spacelift `liftoff`, env0 Migration 
 
 | Path | What |
 | --- | --- |
-| [`docs/playbook.md`](docs/playbook.md) | Manual runbook: get back to running Terraform on Azure without HCP Terraform. Ships before the tool. |
+| [`docs/walkthrough.md`](docs/walkthrough.md) | Hands-on test of the CLI in an Azure sandbox, from an HCP binding to `verified`. |
+| [`docs/playbook.md`](docs/playbook.md) | Manual runbook: get back to running Terraform on Azure without HCP Terraform, with or without the CLI. |
+| [`cmd/`](cmd/), [`internal/`](internal/) | The Go CLI. Layout in spec §6. |
 | [`docs/spec.md`](docs/spec.md) | Product + technical spec for the CLI. |
 | [`docs/adr/`](docs/adr/) | Architecture decision records. |
 | [`AGENTS.md`](AGENTS.md) | Context and conventions for coding agents (`CLAUDE.md` imports it). |
@@ -29,3 +33,7 @@ Vendor migration tools (Scalr `migrate.sh`, Spacelift `liftoff`, env0 Migration 
 - Migrating to another hosted vendor (they already ship tools for that).
 - Translating Sentinel policies (reported, not converted).
 - HCP Terraform Stacks, run tasks, no-code modules.
+
+## License
+
+[Apache License 2.0](LICENSE). See [NOTICE](NOTICE).

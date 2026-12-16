@@ -1,7 +1,7 @@
 apiVersion: groundstate.dev/v1alpha1
 kind: Migration
 metadata:
-  name: fsi-platform
+  name: contoso-platform
 engine:
   name: terraform
   version: 1.13.3

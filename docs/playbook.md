@@ -144,6 +144,8 @@ Bootstrap the backend itself with a small separate Terraform root (local state, 
 
 ## 3A. Restore — state copy available
 
+> The CLI automates this path: `groundstate move`, then `rewrite`, then `verify run`. It applies the lineage and serial checks below and records evidence. See [walkthrough.md](walkthrough.md) §6. The manual steps below still work without it.
+
 ```sh
 # 1. Swap cloud {} for backend "azurerm" {} in config (see §2)
 # 2. Point at the new backend WITHOUT trying to contact app.terraform.io
@@ -165,6 +167,8 @@ Notes:
 - If the backup is stale, the plan shows drift (real changes made after the backup). Reconcile each diff deliberately: update config, `import`, or `state rm`. Never blanket-apply.
 
 ## 3B. Reconstruct — no state
+
+> The CLI automates the match and import: `groundstate reconstruct`, then `reconstruct --apply-imports`, which applies only an import-only plan. It covers resources in the listed resource groups. See [walkthrough.md](walkthrough.md) §7 and spec §5 for what it can't match.
 
 Goal: rebuild state that maps **your existing config's addresses** to live Azure resource IDs. Do not adopt generated config wholesale — your config is the source of truth.
 
