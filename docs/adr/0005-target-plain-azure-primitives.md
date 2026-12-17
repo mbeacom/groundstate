@@ -50,7 +50,7 @@ Directly reduces third-party concentration risk. It's what an exit plan under DO
 
 ## Consequences
 
-- Easier: a clear positioning story; no service to run; fits Microsoft field motions.
+- Easier: a clear positioning story; no service to run; uses only services an Azure customer already operates and governs.
 - Harder: groundstate must ship good pipeline templates, because that's the replacement run path.
 - **How we would know this was wrong:** if design partners consistently ask for a vendor target, or abandon migrations for lack of hosted features.
 - Revisit if: OpenTofu or multi-cloud workspaces become the majority of partner demand.

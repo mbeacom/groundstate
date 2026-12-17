@@ -2,11 +2,11 @@
 
 ## What this is
 
-A Go CLI (planned) plus a manual playbook for exiting HCP Terraform onto plain Azure primitives (an `azurerm` backend, Entra workload identity federation, Key Vault, GH Actions/ADO). Read `README.md`, then `docs/playbook.md`, then `docs/spec.md`.
+A public, pre-alpha Go CLI plus a manual playbook for exiting HCP Terraform onto plain Azure primitives (an `azurerm` backend, Entra workload identity federation, Key Vault, GH Actions/ADO). Read `README.md`, then `docs/playbook.md`, then `docs/spec.md`. `docs/walkthrough.md` runs the CLI end to end in a sandbox. This is a personal project, not affiliated with the owner's employer.
 
 ## Current phase
 
-M1 spike (scope in `docs/spec.md` §8). M0 (playbook, spec, ADRs) is merged. ADRs 0002, 0003, 0004, 0006 and 0007 are still `proposed`: code built on them must say so in its PR, and must not get ahead of a decision that hasn't been ratified.
+M1 (scope and status in `docs/spec.md` §8). M0 is merged. The M1 offline chain works end to end. HCP-mode `discover` is not built yet (HCP Terraform was restored on 2026-12-14, so it can now be built and tested), and `target --apply` (M2) waits on the ADR-0004 question in spec §9. Only ADRs 0001 and 0005 are accepted. 0002, 0003, 0004 and 0006–0009 are still `proposed`: code built on them must say so in its PR, and must not get ahead of a decision that hasn't been ratified.
 
 ## Decisions (adrkit, see ADR-0001)
 

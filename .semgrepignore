@@ -1,0 +1,8 @@
+# Semgrep reads this file instead of its built-in defaults.
+:include .gitignore
+.git/
+
+# Synthetic Terraform inputs for parser, matcher and rewrite tests. They are
+# never applied, so infrastructure-hardening rules (Key Vault network ACLs,
+# storage TLS, ...) do not apply to them. Go code is still scanned everywhere.
+**/testdata/**/*.tf

@@ -51,7 +51,7 @@ func newPlanCmd(g *globals) *cobra.Command {
 			"targeted: for move, that the stateSource is readable raw state no newer than the\n" +
 			"pinned engine; for reconstruct, that scope.resourceGroups is set. It then records\n" +
 			"planned, or blocked with the reason. It reads only local files and contacts nothing.\n\n" +
-			"--strategy changes one workspace's strategy and resets it to planned; it is the\n" +
+			"--strategy changes one workspace's strategy and resets it to discovered and plans it again; it is the\n" +
 			"only way a workspace moves backwards (spec §3.1).\n\n" +
 			"Exit codes: 0 all planned, 1 tool error, 3 a workspace blocked.",
 		Args: cobra.NoArgs,

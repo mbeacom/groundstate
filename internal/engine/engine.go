@@ -82,7 +82,11 @@ func Resolve(ctx context.Context, e manifest.Engine, explicitPath string) (strin
 	}
 	// The two engines' version numbers overlap, so check the product too:
 	// `--engine-path` pointing at the other engine must not pass.
-	out, err := exec.CommandContext(ctx, path, "version").Output()
+	// path is the engine binary the operator chose: found on PATH by the
+	// manifest's engine name, or given with --engine-path. Running it is
+	// the point. The arguments are fixed and no shell is involved, and the
+	// binary must still prove its product and exact version below.
+	out, err := exec.CommandContext(ctx, path, "version").Output() // nosemgrep: go.lang.security.audit.dangerous-exec-command.dangerous-exec-command
 	if err != nil {
 		return "", fmt.Errorf("%w: cannot run %s version", ErrUnavailable, path)
 	}

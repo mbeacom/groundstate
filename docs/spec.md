@@ -15,7 +15,7 @@
 | Satisfy third-party exit requirements | A tested exit plan with evidence, per workspace (DORA, interagency TPRM) |
 | Avoid incidents during the move | Zero unplanned destroys/replacements during migration |
 
-**Primary user:** a platform engineer at a regulated enterprise (FSI first), running dozens to thousands of workspaces on Azure.
+**Primary user:** a platform engineer at a regulated enterprise, running dozens to thousands of workspaces on Azure.
 
 **Secondary user:** a risk/compliance reviewer who consumes the evidence pack.
 
@@ -45,7 +45,7 @@ Everything flows through one reviewable, git-committable file, `groundstate.yaml
 apiVersion: groundstate.dev/v1alpha1
 kind: Migration
 metadata:
-  name: fsi-platform
+  name: contoso-platform
 engine:                # default for every workspace (ADR-0006)
   name: terraform      # terraform | tofu
   version: 1.13.3      # exact pin; groundstate runs only this binary version
@@ -116,9 +116,9 @@ The manifest schema is versioned. Generate a JSON Schema from Go types for edito
 | --- | --- |
 | `backup://<path>` | Path relative to the manifest file |
 | `file://<absolute path>` | Absolute local path |
-| `hcp://<org>/<workspace>` | Pull current state through the HCP/TFE API; needs `source.type` `hcp` or `tfe` |
+| `hcp://<org>/<workspace>` | Pull current state through the HCP/TFE API; needs `source.type` `hcp` or `tfe`. Not built yet: no command reads from HCP. |
 
-- Empty or absent means no copy exists, so `plan` selects `reconstruct`.
+- Empty or absent means no copy exists, so `discover` proposes `reconstruct`. `plan` checks the strategy; it never changes one without `--strategy`.
 - Anything else is a validation error. State files themselves are never committed (see `.gitignore`).
 
 **Source types.**
@@ -128,6 +128,8 @@ The manifest schema is versioned. Generate a JSON Schema from Go types for edito
 | `hcp` | `organization`; `hostname` defaults to `app.terraform.io` | — |
 | `tfe` | `organization` and `hostname` | — |
 | `offline` | nothing | `hcp://` state sources |
+
+The manifest accepts `hcp` and `tfe` today, but no command reads from HCP yet. Only `offline` works end to end.
 
 **Writers.** At most one process mutates a given workspace's entry at a time.
 - In CI this is enforced with `concurrency: groundstate-<workspace>` (Actions) or an exclusive lock (ADO).
@@ -144,20 +146,24 @@ The manifest schema is versioned. Generate a JSON Schema from Go types for edito
 
 ## 4. Commands
 
-All commands support `--manifest`, `--dry-run`, `--output json|table`, and `--workspace` (filter, repeatable).
+All commands take `--manifest` and `--output json|table`.
+- `--workspace` (repeatable) selects workspaces. It is required by `move`, `rewrite`, `reconstruct`, `verify run` and `secrets inventory`. It is optional for `plan` and `target`, where the default is every eligible workspace.
+- `--dry-run` exists on `discover`, `plan`, `target`, `rewrite` and `reconstruct`. `move` and `verify run` have no dry run: their only writes are the step itself and its evidence.
+
+To try the commands end to end, see [walkthrough.md](walkthrough.md).
 
 | Command | Reads | Writes | Notes |
 | --- | --- | --- | --- |
-| `discover` | TFC API *or* repos + state backups | manifest (workspaces, vars metadata, varsets, VCS links, run triggers, policies) | Offline mode (M1, §4.4) scans repos for `cloud`/`remote` blocks and matches state backups. HCP mode is later. Never reads sensitive values. |
+| `discover` | TFC API *or* repos + state backups | manifest workspaces. Offline: name, repo, path, strategy, stateSource, container, key, phase `discovered`. HCP mode, later: also vars metadata, varsets, VCS links, run triggers, policies | Offline mode (M1, §4.4) scans repos for `cloud`/`remote` blocks and matches state backups. HCP mode is later. Never reads sensitive values. |
 | `plan` | manifest, state source (metadata only) | manifest (status; strategy and empty container/key with `--strategy`), evidence | Checks what the strategy needs and records `planned` or `blocked`, per §4.7. `discover` proposes the strategy: `move` when a state source exists, otherwise `reconstruct`. |
 | `target` | manifest, Azure storage (data-plane list) | manifest (status), evidence; M2: Azure resources, pipeline files, federated credentials | M1 is check-only, per §4.7. M2 emits Terraform/Bicep for the backend rather than calling ARM directly by default (`--apply` to provision). |
-| `move` | state source | target blob | Validates lineage/serial/version per §4.2; refuses to overwrite a newer serial without `--force`. |
+| `move` | state source | target blob | Validates lineage/serial/version per §4.2; refuses to overwrite a newer serial. `--force` is not built in M1, so every forceable refusal ends `blocked`. |
 | `reconstruct` | Azure (Resource Graph + aztft type mapping) + repo config | `groundstate_imports.tf` per workspace | Generates import blocks mapped to existing config addresses, per §5; never writes resource config. Imports only with `--apply-imports`, and only an import-only plan (§5 step 6). |
 | `rewrite` | repo | working-tree edit (M1); branch + PR later | `rewrite --workspace <name> --checkout <clone>`: HCL rewrite preserving comments/formatting, per §4.3. |
 | `verify` | target | evidence pack | `verify run --workspace <name> --checkout <clone>` runs `init -reconfigure`, `plan -out`, and `show -json` in `<clone>/<path>`; classifies per §4.1. Zero changes are required to reach `verified`. `verify classify <plan.json>` classifies offline and changes nothing. |
 | `secrets inventory` | repo config, tfvars, state source | evidence only | Names-only inventory and rotation report, per §4.5 (ADR-0008, proposed). |
 | `secrets entra` | Microsoft Graph, ARM (read-only) | evidence only | Federated credentials trusting HCP/TFE, and those apps' credentials, per §4.6. |
-| `report` | manifest + evidence | Markdown/HTML exit-plan report | Built for a risk reviewer. |
+| `report` | manifest + evidence | Markdown/HTML exit-plan report | Built for a risk reviewer. Not built yet (M4). |
 
 ### Safety invariants
 
@@ -167,7 +173,7 @@ These restate [ADR-0004](adr/0004-safety-invariants.md), which governs if the tw
 2. Never `apply` anything except an import-only plan (§4.1 classification `import-only`), and only with `--apply-imports`.
 3. A plan with any `update`, `replace`, or `delete` blocks the workspace at `failed` with the diff attached. (§4.1 applies this as an allowlist, so `create` and `forget` block too; see the open question in §9.)
 4. Secrets never hit logs, the manifest, or evidence. Redact by default.
-5. `move` refuses to overwrite a target state with a higher serial unless forced (§4.2).
+5. `move` refuses to overwrite a target state with a higher serial unless forced (§4.2). Forcing is not built in M1, so the refusal always holds.
 6. Every mutating step is idempotent and records its result before moving on ([ADR-0003](adr/0003-manifest-driven-workflow.md)).
 
 ### 4.1 `verify` contract
@@ -603,25 +609,34 @@ Results:
 - **Layout:**
 
   ```bash
-  cmd/groundstate/        # cobra entrypoint
-  internal/manifest/      # types, load/save, schema gen
-  internal/source/hcp/    # go-tfe adapter
-  internal/source/offline/
-  internal/target/azure/  # backend, identity, Key Vault
-  internal/pipeline/      # GH Actions / ADO templates (text/template, embedded)
-  internal/state/         # pull/push, lineage checks
-  internal/reconstruct/   # aztft type mapping + matcher + import emitter (ARG lister next)
-  internal/rewrite/       # hclwrite edits, PR creation
-  internal/verify/        # terraform-exec, evidence
-  testdata/
+  cmd/groundstate/          # cobra entrypoint
+  internal/cli/             # one file per command
+  internal/manifest/        # types, strict load/save, phase graph (§3.1)
+  internal/discover/        # offline discover: repo scan + backup matching (§4.4)
+  internal/source/offline/  # read state backups
+  internal/state/           # classify state, §4.2 move decision table, engine-version check
+  internal/engine/          # run the pinned terraform/tofu binary (terraform-exec)
+  internal/target/azure/    # backend block, container check (§4.7)
+  internal/config/          # what a root module declares (terraform-config-inspect)
+  internal/reconstruct/     # Resource Graph lister, aztft mapping, matcher, import emitter (§5)
+  internal/rewrite/         # hclwrite edits (§4.3)
+  internal/verify/          # plan classification, zero-diff gate (§4.1)
+  internal/evidence/        # value-free evidence files
+  internal/secrets/         # names-only inventory (§4.5)
+  internal/entra/           # read-only federated credential scan (§4.6)
+  # planned, not built:
+  internal/source/hcp/      # go-tfe adapter (HCP-mode discover, hcp:// sources)
+  internal/pipeline/        # GH Actions / ADO templates (M2)
   ```
 
-- **Key dependencies:** `hashicorp/go-tfe`, `hashicorp/hcl/v2` (`hclwrite`), `hashicorp/terraform-exec`, `hashicorp/terraform-config-inspect`, `magodo/aztft` (ID→type mapping, ADR-0007), `opentofu`/`terraform` binaries via `terraform-exec` (ADR-0006), Azure SDK for Go, `spf13/cobra`, `google/go-github`.
+- **Key dependencies (in use):** `hashicorp/hcl/v2` (`hclwrite`), `hashicorp/terraform-exec`, `hashicorp/terraform-json`, `hashicorp/terraform-config-inspect`, `magodo/aztft` (ID→type mapping, ADR-0007), the Azure SDK for Go (`azidentity`, `armresourcegraph`, `armmsi`, `azblob`), and `spf13/cobra`. `opentofu`/`terraform` binaries run through `terraform-exec` (ADR-0006).
+- **Planned:** `hashicorp/go-tfe` (HCP mode) and `google/go-github` (opening rewrite PRs).
 - **Distribution:** goreleaser → GitHub Releases, Homebrew tap, winget; signed checksums; SBOM.
 
 ## 7. Testing strategy
 
-- Unit: manifest round-trip, HCL rewrite golden files, matcher fixtures.
+- Unit: manifest round-trip, HCL rewrite golden files, matcher fixtures. CI also runs an engine job on Terraform 1.13.3 and OpenTofu 1.13.11.
+- Manual: [walkthrough.md](walkthrough.md), in an Azure sandbox. Last run 2026-12-14 on Terraform 1.13.3: both workspaces reached `verified`.
 - Integration: a throwaway HCP Terraform org and Azure subscription; tagged CI job, manual trigger.
 - E2E acceptance: a sample estate (approximately 10 workspaces with modules, `for_each`, and a remote-state dependency) migrated end to end, which must reach `verified` for all.
 
@@ -637,11 +652,27 @@ Results:
 
 **Go/no-go after M1:** 2–3 design partners committed.
 
+**Command status (2026-12-14).** "Live" means run against a real Azure sandbox with Terraform 1.13.3, and with OpenTofu 1.13.11 where noted. The latest live run is [walkthrough.md](walkthrough.md) (Terraform).
+
+| Command | Built | Live-tested | Notes |
+| --- | --- | --- | --- |
+| `manifest validate` | yes | yes | |
+| `discover` (offline) | yes | yes, both engines | HCP mode not built |
+| `plan` | yes | yes, both engines | |
+| `target` (check-only) | yes | yes, both engines | permission-denied (403) cases tested with fakes only |
+| `target --apply` | no | — | M2, waits on the ADR-0004 question in §9 |
+| `move` | yes | yes, both engines | `--force` not built |
+| `rewrite` | yes | yes, both engines | working-tree edit only, no PR |
+| `verify run`, `verify classify` | yes | yes, both engines | |
+| `reconstruct`, `--apply-imports` | yes | yes, both engines | M3 scope, built early for the HCP outage. Matcher corpus and the ≥80% target not measured |
+| `secrets inventory`, `secrets entra` | yes | yes | ADR-0008 (proposed). Report only, never rotates |
+| `report` | no | — | M4 |
+
 **M1 exit run (2026-12-13, Terraform 1.13.3, Azure sandbox, deleted afterwards).** The workload was a real `azurerm_resource_group` plus `terraform_data`, applied on a local backend to stand in for an HCP backup (serial 3). The repo carried a `cloud {}` binding, an origin remote, and a second HCP-bound directory with no backup.
 - `discover` proposed `move` from the backup for the first workspace and `reconstruct` for the second.
 - `move` reported moved, then moved again as an idempotent re-run ("target already holds this state").
 - `rewrite` replaced the binding in place.
-- `verify run` reached **`verified`** (clean). This meets the M1 exit criterion except HCP-mode `discover`, which waits for HCP to be reachable.
+- `verify run` reached **`verified`** (clean). This meets the M1 exit criterion except HCP-mode `discover`, which was waiting for HCP to be reachable. HCP Terraform was restored on 2026-12-14; HCP mode is still not built.
 - A tag added to the resource group in Azure after the backup made `verify` fail with exit 2, naming `azurerm_resource_group.app`. This is the stale-backup safety net.
 
 Gaps found:
@@ -651,7 +682,6 @@ Gaps found:
 
 ## 9. Open questions
 
-- Microsoft outside-activity / OSS policy: personal repo vs. Microsoft-sanctioned asset?
 - Private module registry: out of scope, or a simple "mirror to a Git tag / Azure Artifacts" helper?
 - Multi-cloud workspaces (AWS/GCP resources alongside Azure) — report only?
 - ADR-0004 invariant 3 lists `update`/`replace`/`delete`. §4.1 also blocks `create` and `forget`. Confirm the allowlist reading, or amend through a superseding ADR.

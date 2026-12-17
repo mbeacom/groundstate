@@ -266,7 +266,7 @@ func TestInvariant3_RealEngineWrongBackendNeverVerifies(t *testing.T) {
 		}
 		t.Skipf("%s not on PATH", name)
 	}
-	out, _ := exec.Command(bin, "version").Output()
+	out, _ := exec.Command(bin, "version").Output() // nosemgrep: go.lang.security.audit.dangerous-exec-command.dangerous-exec-command -- test runs the terraform/tofu binary found on PATH, fixed args, no shell
 	v := strings.TrimPrefix(strings.Fields(string(out))[1], "v")
 
 	for _, fixture := range []string{"clean", "dirty"} {
