@@ -23,6 +23,10 @@ Use a version such as `v0.1.0-rc.1` for a trial run. Every release is marked as 
 2. Runs every job in `go.yml`: tests, both engines, and a trial build.
 3. Builds macOS and Linux (amd64, arm64) and Windows (amd64) with GoReleaser, writes an SBOM per archive, signs `checksums.txt` with cosign, and creates the GitHub Release. Signing uses the workflow's own identity, so there is no key to manage.
 
+## Restrict who can release
+
+Anyone who can push a `v*` tag can publish a release. The `on-main` check only catches mistakes, because a tag runs the copy of `release.yml` in its own commit, which could have the check removed. To enforce it, add a [tag ruleset](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/creating-rulesets-for-a-repository) for `v*` that restricts creating, updating and deleting tags to the maintainer.
+
 ## Try the build locally
 
 This publishes nothing. Output goes to `dist/`, which git ignores.

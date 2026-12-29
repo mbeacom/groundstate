@@ -13,7 +13,9 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  # Tags bypass PR review, so only commits already on main may be released.
+  # Catches tagging the wrong commit by mistake. It is not a security control: a
+  # tag runs its own commit's copy of this file. See "Restrict who can release"
+  # in docs/releasing.md.
   on-main:
     runs-on: ubuntu-latest
     steps:
