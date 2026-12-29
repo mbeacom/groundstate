@@ -32,7 +32,7 @@ Or download a binary for macOS, Linux or Windows:
 gh release download vX.Y.Z --repo mbeacom/groundstate
 ```
 
-Verify the download with [cosign](https://docs.sigstore.dev/cosign/system_config/installation/) before unpacking it:
+Verify the download with [cosign](https://docs.sigstore.dev/cosign/system_config/installation/) v3 or later before unpacking it:
 
 ```bash
 cosign verify-blob checksums.txt --bundle checksums.txt.sigstore.json \

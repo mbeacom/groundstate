@@ -37,7 +37,8 @@ go run github.com/goreleaser/goreleaser/v2@v2.20.7 release --snapshot --clean --
 
 ## If a release fails
 
-- **Nothing was published:** re-run the failed jobs.
+- **A temporary failure, and nothing was published:** re-run the failed jobs.
+- **The tag is on a commit that is not on `main`:** leave the tag, and release the next version from `main`.
 - **A partial GitHub Release exists:** delete the release but keep the tag, then re-run the failed jobs.
 - **The code has to change:** fix it on `main` and release a new patch version.
 

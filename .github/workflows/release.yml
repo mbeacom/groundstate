@@ -57,3 +57,6 @@ jobs:
           args: release --clean
         env:
           GITHUB_TOKEN: ${{ github.token }}
+          # Release the tag that was pushed. Otherwise GoReleaser picks one, and
+          # prefers v0.1.0-rc.1 over v0.1.0 when both are on the same commit.
+          GORELEASER_CURRENT_TAG: ${{ github.ref_name }}
