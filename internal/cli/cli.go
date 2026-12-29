@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"runtime/debug"
+	"strings"
 	"text/tabwriter"
 
 	"github.com/spf13/cobra"
@@ -16,8 +18,24 @@ import (
 	"github.com/mbeacom/groundstate/internal/verify"
 )
 
-// Version is set at build time with -ldflags "-X .../internal/cli.Version=...".
+// Version is set at build time with -ldflags "-X .../internal/cli.Version=...",
+// or resolved at startup. Evidence files record it too, so there is one value.
 var Version = "dev"
+
+func init() {
+	info, _ := debug.ReadBuildInfo()
+	Version = resolveVersion(Version, info)
+}
+
+// resolveVersion prefers the version stamped at build time. Without one it
+// falls back to the module version Go records, so `go install ...@v0.1.0`
+// reports 0.1.0. The leading v is dropped to match release builds.
+func resolveVersion(stamped string, info *debug.BuildInfo) string {
+	if stamped != "dev" || info == nil || info.Main.Version == "" || info.Main.Version == "(devel)" {
+		return stamped
+	}
+	return strings.TrimPrefix(info.Main.Version, "v")
+}
 
 // exitError carries a specific process exit code (spec §4.1) up to main.
 type exitError struct {
@@ -69,6 +87,7 @@ func newRoot(stdout, stderr io.Writer) *cobra.Command {
 	g := &globals{}
 	root := &cobra.Command{
 		Use:           "groundstate",
+		Version:       Version,
 		Short:         "Exit HCP Terraform onto plain Azure primitives, and prove it",
 		SilenceUsage:  true,
 		SilenceErrors: true,
@@ -81,6 +100,7 @@ func newRoot(stdout, stderr io.Writer) *cobra.Command {
 	}
 	root.SetOut(stdout)
 	root.SetErr(stderr)
+	root.SetVersionTemplate("{{.Version}}\n")
 	root.PersistentFlags().StringVar(&g.manifest, "manifest", "groundstate.yaml", "path to the manifest")
 	root.PersistentFlags().StringVarP(&g.output, "output", "o", "table", "output format: table or json")
 

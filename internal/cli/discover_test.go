@@ -3,6 +3,7 @@ package cli
 import (
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -187,5 +188,37 @@ func TestDiscoverExplicitBackup(t *testing.T) {
 	}
 	if code, _, errs := run(t, "discover", "--manifest", mpath, "--repo", co, "--backup", "nofile"); code != 1 || !strings.Contains(errs, "<workspace>=<file>") {
 		t.Fatalf("bad --backup: exit %d %s", code, errs)
+	}
+}
+
+// Runs a real, unstamped binary: go test does not record a module version, so
+// an in-process run cannot tell the two values apart.
+func TestEvidenceRecordsReportedVersion(t *testing.T) {
+	bin := filepath.Join(t.TempDir(), "groundstate.exe")
+	if out, err := exec.Command("go", "build", "-o", bin, "../../cmd/groundstate").CombinedOutput(); err != nil {
+		t.Fatalf("build: %v\n%s", err, out)
+	}
+	want, err := exec.Command(bin, "--version").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	mpath, co := setupDiscover(t, "https://github.com/contoso/payments.git")
+	if out, err := exec.Command(bin, "discover", "--manifest", mpath, "--repo", co).CombinedOutput(); err != nil {
+		t.Fatalf("discover: %v\n%s", err, out)
+	}
+	m, err := manifest.Load(mpath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(filepath.Join(filepath.Dir(mpath), findWorkspace(m, "api-prod").Status.Evidence))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ev DiscoverEvidence
+	if err := json.Unmarshal(data, &ev); err != nil {
+		t.Fatal(err)
+	}
+	if ev.Groundstate != strings.TrimSpace(string(want)) {
+		t.Fatalf("evidence records %q, --version reports %q", ev.Groundstate, want)
 	}
 }

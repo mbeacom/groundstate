@@ -631,7 +631,7 @@ Results:
 
 - **Key dependencies (in use):** `hashicorp/hcl/v2` (`hclwrite`), `hashicorp/terraform-exec`, `hashicorp/terraform-json`, `hashicorp/terraform-config-inspect`, `magodo/aztft` (ID→type mapping, ADR-0007), the Azure SDK for Go (`azidentity`, `armresourcegraph`, `armmsi`, `azblob`), and `spf13/cobra`. `opentofu`/`terraform` binaries run through `terraform-exec` (ADR-0006).
 - **Planned:** `hashicorp/go-tfe` (HCP mode) and `google/go-github` (opening rewrite PRs).
-- **Distribution:** goreleaser → GitHub Releases, Homebrew tap, winget; signed checksums; SBOM.
+- **Distribution:** GoReleaser → GitHub Releases on version tags, with signed checksums and SBOMs ([releasing.md](releasing.md)). **Planned:** Homebrew tap, winget.
 
 ## 7. Testing strategy
 

@@ -1,0 +1,28 @@
+version: 2
+project_name: groundstate
+builds:
+  - main: ./cmd/groundstate
+    env: [CGO_ENABLED=0]
+    targets: [darwin_amd64, darwin_arm64, linux_amd64, linux_arm64, windows_amd64]
+    flags: [-trimpath]
+    ldflags: ["-s -w -X github.com/mbeacom/groundstate/internal/cli.Version={{ .Version }}"]
+    mod_timestamp: "{{ .CommitTimestamp }}"
+archives:
+  - formats: [tar.gz]
+    format_overrides:
+      - goos: windows
+        formats: [zip]
+    files: [LICENSE, NOTICE, README.md]
+checksum:
+  name_template: checksums.txt
+sboms:
+  - artifacts: archive
+signs:
+  - cmd: cosign
+    artifacts: checksum
+    signature: "${artifact}.sigstore.json"
+    args: [sign-blob, "--bundle=${signature}", "${artifact}", --yes]
+changelog:
+  use: github-native
+release:
+  prerelease: true # pre-alpha; change to auto at v1
