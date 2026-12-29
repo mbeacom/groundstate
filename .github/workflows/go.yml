@@ -5,6 +5,7 @@ on:
   pull_request:
   push:
     branches: [main]
+  workflow_call: # release.yml runs these jobs before publishing
 
 permissions:
   contents: read
@@ -74,3 +75,25 @@ jobs:
         run: go test -count=1 -v -run 'Engine|Exec|Resolve' ./internal/engine ./internal/cli
       - name: rewrite goldens are engine-formatted
         run: ${{ matrix.engine }} fmt -check -recursive -diff internal/rewrite/testdata
+
+  # Trial release build: same config as release.yml, nothing signed or published.
+  snapshot:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - uses: anchore/sbom-action/download-syft@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+      - uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
+        with:
+          version: v2.20.7
+          args: release --snapshot --clean --skip=sign
+      - name: binary reports the release version
+        run: |
+          want="$(jq -r .version dist/metadata.json)"
+          got="$(./dist/groundstate_linux_amd64_v1/groundstate version)"
+          [ -n "$want" ] && [ "$got" = "$want" ] || { echo "binary says '$got', want '$want'"; exit 1; }
